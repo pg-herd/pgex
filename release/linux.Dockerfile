@@ -2,7 +2,7 @@ FROM rust:1.99.1-bookworm AS build
 ARG TARGETARCH
 WORKDIR /build
 ENV CARGO_INCREMENTAL=0
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential clang libclang-dev libpq-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential clang libclang-dev libpq-dev libssl-dev bison flex git \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/

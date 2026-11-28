@@ -82,15 +82,21 @@ jobs:
             release-${{ matrix.target }}-${{ env.NATIVE_CACHE_KEY }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
             release-${{ matrix.target }}-${{ env.NATIVE_CACHE_KEY }}-${{ hashFiles('rust-toolchain.toml') }}-
 
+      - name: Build pgex and install the matching PostgreSQL test server
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked --target "$RUST_TARGET"
+          make -j4 -C target/pg-dump-build install
+          echo "PGEX_TEST_PG18_SERVER_BIN=$GITHUB_WORKSPACE/target/pg-dump-build/install/bin" >> "$GITHUB_ENV"
+
       - name: Run the full macOS test suite
         if: runner.os == 'macOS'
         run: cargo test --locked --target "$RUST_TARGET" -- --test-threads=2
 
-      - name: Build and check macOS runtime dependencies
+      - name: Check macOS runtime dependencies
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          cargo build --release --locked --target "$RUST_TARGET"
           mkdir -p release-output
           cp "target/$RUST_TARGET/release/pgex" release-output/
           bash release/check-macos-linkage.sh release-output/pgex | tee release-output/runtime-dependencies.txt

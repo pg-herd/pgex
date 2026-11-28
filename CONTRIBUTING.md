@@ -13,7 +13,7 @@ Install the native build dependencies:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential clang libclang-dev libpq-dev ca-certificates
+sudo apt-get install build-essential clang libclang-dev libpq-dev libssl-dev bison flex git ca-certificates
 cargo build --release --locked
 ./target/release/pgex --help
 ```
@@ -40,37 +40,40 @@ OpenSSL backend. SQL scanning and offline syntax validation use unmodified
 `libpg_query`, built by the pinned `pg_query` package. The C adapter preserves
 original predicate byte ranges without decoding a Rust AST.
 
-The parser is statically linked; libclang is required at build time, not runtime.
-Libpq remains a runtime dependency. The supported runtime packages are listed in
-the README. No database driver or parser library is patched or vendored in this
-repository.
+The parser and [native schema planner](crates/pg-dump-planner/README.md) are
+statically linked. Cargo fetches the pinned PostgreSQL source for planner
+headers and support libraries on the first build. Libclang is a build dependency.
+Libpq is a runtime dependency. The supported runtime packages are listed in the README.
 
 ## Checks and tests
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --locked --lib --bin pgex       # Unit and CLI argument tests.
 cargo test --locked --test integration    # PostgreSQL and end-to-end CLI tests.
-cargo test --locked -- --test-threads=2    # Full suite, with limited test concurrency.
+cargo test --workspace --locked -- --test-threads=2
 ```
 
 Start Docker or Docker Desktop before running integration tests. Testcontainers
-starts disposable PostgreSQL 17 instances, generates TLS certificates and
-passwords, and removes the containers afterward. The first run may pull the
-pinned `postgres:17.12-bookworm` image. No existing database is required.
+starts disposable instances from the pinned `postgres:17.12-bookworm` and
+`postgres:18.7-bookworm` images, generates TLS certificates and passwords, and
+removes the containers afterward.
 
 On macOS, the same tests can start disposable native PostgreSQL instances instead:
 
 ```sh
 brew install postgresql@17
-PGEX_TEST_POSTGRES_BIN="$(brew --prefix postgresql@17)/bin" \
-  cargo test --locked -- --test-threads=2
+cargo build --locked
+make -j4 -C target/pg-dump-build install
+export PGEX_TEST_POSTGRES_BIN="$(brew --prefix postgresql@17)/bin"
+export PGEX_TEST_PG18_SERVER_BIN="$PWD/target/pg-dump-build/install/bin"
+cargo test --workspace --locked -- --test-threads=2
 ```
 
 This does not use a running PostgreSQL service. Each test initializes its own data
 directory, certificate, password, and port, and stops its server on cleanup. An
-invalid `PGEX_TEST_POSTGRES_BIN` fails the test; it does not fall back to Docker.
+invalid native PostgreSQL path fails the test.
 `PGEX_TEST_BINARY` optionally selects the executable used by CLI integration
 tests, so release checks can exercise the optimized binary without compiling an
 optimized version of every test.

@@ -1,5 +1,6 @@
 mod layout;
 pub mod objects;
+pub mod planner_child;
 mod reader;
 mod validation;
 

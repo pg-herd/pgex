@@ -64,6 +64,7 @@ static void emit_table_layout(PgexReceiveTableLayout receive, void *context, con
         .column_count = count,
         .relation_oid = table->dobj.catId.oid,
         .relation_kind = table->relkind,
+        .relation_persistence = table->relpersistence,
     };
     receive(context, &layout);
     pg_free(columns);
@@ -78,10 +79,10 @@ static uint64_t monotonic_ns(void)
     return (uint64_t) now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
 }
 
-void pgex_child_plan(const PgexSettings *settings, PGconn *connection,
-                     void *context, PgexReceiveEntry receive, PgexRecordObject record,
-                     PgexReceiveTableLayout receive_table, uint64_t *discovery_start,
-                     uint64_t *sort_start, uint64_t *actions_start)
+void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connection,
+                                  void *context, PgexReceiveEntry receive, PgexRecordObject record,
+                                  PgexReceiveTableLayout receive_table, uint64_t *discovery_start,
+                                  uint64_t *sort_start, uint64_t *actions_start)
 {
     bool full = settings->full;
     progname = "pgex";
@@ -106,7 +107,7 @@ void pgex_child_plan(const PgexSettings *settings, PGconn *connection,
     archive.toc = head.prev = head.next = &head;
     fout->numWorkers = 1;
     fout->minRemoteVersion = 90200;
-    fout->maxRemoteVersion = 180099;
+    fout->maxRemoteVersion = INT_MAX;
     SetArchiveOptions(fout, &dopt, NULL);
     fout->remoteVersion = PQserverVersion(connection);
     fout->remoteVersionStr = pg_strdup(PQparameterStatus(connection, "server_version"));

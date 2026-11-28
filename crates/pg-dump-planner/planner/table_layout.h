@@ -19,6 +19,7 @@ typedef struct {
     size_t column_count;
     uint32_t relation_oid;
     char relation_kind;
+    char relation_persistence;
 } PgexTableLayout;
 
 typedef void (*PgexReceiveTableLayout)(void *, const PgexTableLayout *);

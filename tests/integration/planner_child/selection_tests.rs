@@ -1,0 +1,313 @@
+use super::{PostgresTestDatabase, archive, planner_command};
+use anyhow::Result;
+use pgex::{
+    catalog::planner_child::{PlannerChild, Profile},
+    connection::Row,
+    snapshot::SnapshotTimeouts,
+};
+
+#[tokio::test]
+async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter() -> Result<()> {
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = db.connector().await?;
+    let observer = connector.connect().await?;
+    let sql = observer.client();
+    sql.batch_execute(
+        "CREATE TABLE chosen(id serial PRIMARY KEY); CREATE TABLE omitted(i int);
+        COMMENT ON TABLE chosen IS 'parent selection'",
+    )
+    .await?;
+    sql.batch_execute("ALTER ROLE pgex_test SET log_statement = 'all'")
+        .await?;
+    for (profile, full) in [(Profile::Clone, true), (Profile::SchemaOnly, false)] {
+        let before = db.stderr().await?;
+        // The schema-only profile retains upstream -t behavior.
+        if !full {
+            sql.batch_execute("BEGIN; LOCK TABLE omitted IN ACCESS EXCLUSIVE MODE")
+                .await?;
+        }
+        let selected = ["public.chosen".parse()?];
+        let exporter_timeouts = if full {
+            SnapshotTimeouts {
+                transaction_ms: 60_000,
+                idle_in_transaction_ms: 45_000,
+            }
+        } else {
+            SnapshotTimeouts::default()
+        };
+        let (source_lease, result) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            PlannerChild::start(
+                planner_command(None)?,
+                &connector,
+                profile,
+                &selected,
+                exporter_timeouts,
+            ),
+        )
+        .await??;
+        let locks=sql.query_one("SELECT
+            EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND relation='chosen'::regclass AND mode='AccessShareLock' AND granted),
+            EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND relation='omitted'::regclass)", &[&result.backend_pid]).await?;
+        assert!(!locks.get::<bool, _>(0));
+        assert!(!locks.get::<bool, _>(1));
+        let log = db.stderr().await?;
+        let trace = log
+            .strip_prefix(&before)
+            .expect("appended PostgreSQL server trace");
+        let exporter_pid = format!("[{}]", result.backend_pid);
+        let exporter_trace: Vec<_> = trace
+            .lines()
+            .filter(|line| line.contains(&exporter_pid))
+            .collect();
+        let exporter_setup: Vec<_> = exporter_trace
+            .iter()
+            .filter_map(|line| line.split_once("statement: ").map(|(_, sql)| sql))
+            .collect();
+        assert_eq!(
+            exporter_setup,
+            [
+                "SELECT pg_catalog.set_config('search_path', '', false)",
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            ]
+        );
+        let timeout_query = exporter_trace
+            .iter()
+            .position(|line| {
+                line.contains(
+                    "SELECT CASE WHEN $1 <> 0 OR pg_catalog.current_setting('transaction_timeout'",
+                )
+            })
+            .unwrap_or_else(|| panic!("exporter timeout setup missing: {exporter_trace:#?}"));
+        assert!(
+            exporter_trace[timeout_query + 1].contains(&format!(
+                "Parameters: $1 = '{}', $2 = '{}'",
+                exporter_timeouts.transaction_ms, exporter_timeouts.idle_in_transaction_ms,
+            )),
+            "{exporter_trace:#?}"
+        );
+        assert!(
+            exporter_trace[timeout_query + 2]
+                .contains("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
+            "{exporter_trace:#?}"
+        );
+        let inventory = "SELECT c.tableoid, c.oid, c.relname, c.relnamespace";
+        let setup_statements: Vec<_> = trace[..trace.find(inventory).unwrap()]
+            .lines()
+            .filter_map(|line| line.split_once("statement: ").map(|(_, sql)| sql))
+            .collect();
+        assert!(
+            setup_statements.windows(3).any(|statements| statements
+                == [
+                    "BEGIN",
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                    &format!("SET TRANSACTION SNAPSHOT '{}'", source_lease.snapshot_id()),
+                ]),
+            "pg_dump transaction setup did not precede discovery: {setup_statements:?}"
+        );
+        assert_eq!(
+            trace.matches(inventory).count(),
+            1,
+            "relation inventory was read twice"
+        );
+        let lock = if full {
+            "statement: LOCK TABLE public.chosen, public.omitted IN ACCESS SHARE MODE"
+        } else {
+            "statement: LOCK TABLE public.chosen IN ACCESS SHARE MODE"
+        };
+        let lock_line = trace
+            .lines()
+            .find(|line| line.contains(lock))
+            .expect("stock getTables lock");
+        assert_eq!(trace.matches("statement: LOCK TABLE ").count(), 1);
+        assert!(!lock_line.contains(&exporter_pid));
+        assert!(trace.find(inventory).unwrap() < trace.find(lock).unwrap());
+        let mut expected = if full {
+            archive::stock(&db, source_lease.snapshot_id(), true, &[])?
+        } else {
+            sql.batch_execute("ROLLBACK").await?;
+            archive::stock(&db, source_lease.snapshot_id(), false, &["public.chosen"])?
+        };
+        expected.pre_data.retain(|entry| entry.tag != b"omitted");
+        assert_eq!(result.actions, expected);
+        assert!(result.actions.pre_data.iter().any(|e| e.tag == b"chosen"));
+        assert!(!result.actions.pre_data.iter().any(|e| e.tag == b"omitted"));
+        source_lease.finish().await?;
+    }
+    let selection = ["public.chosen".parse()?, "public.missing".parse()?];
+    let failure = PlannerChild::start(
+        planner_command(None)?,
+        &connector,
+        Profile::Clone,
+        &selection,
+        Default::default(),
+    )
+    .await
+    .err()
+    .expect("a missing selected table must fail the plan");
+    assert!(format!("{failure:#}").contains(r#""public"."missing""#));
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_clone_keeps_transitive_schema_prerequisites_in_stock_order() -> Result<()> {
+    use std::time::Duration;
+    let (db, target) = tokio::try_join!(
+        PostgresTestDatabase::start_pg18(),
+        PostgresTestDatabase::start_pg18()
+    )?;
+    let connector = db.connector().await?;
+    let src = connector.connect().await?;
+    src.client().batch_execute("
+        CREATE SCHEMA sales;
+        CREATE TABLE sales.rates (id int PRIMARY KEY, rate int);
+        CREATE FUNCTION sales.normalize(i int) RETURNS int LANGUAGE SQL IMMUTABLE
+            RETURN i + coalesce((SELECT rate FROM sales.rates WHERE id = i), 0);
+        CREATE TABLE sales.customers (id int PRIMARY KEY, note text);
+        CREATE INDEX unrelated_customer_index ON sales.customers(note);
+        CREATE TABLE sales.orders (id serial PRIMARY KEY, customer_id int REFERENCES sales.customers);
+        CREATE INDEX orders_normalized ON sales.orders (sales.normalize(id));
+        COMMENT ON INDEX sales.orders_normalized IS 'included index comment';
+        GRANT SELECT(id) ON sales.orders TO PUBLIC;
+        CREATE TABLE sales.shipments(id int PRIMARY KEY, order_id int REFERENCES sales.orders);
+        ALTER TABLE sales.orders ADD COLUMN shipment_id int REFERENCES sales.shipments;
+        CREATE TABLE public.orders(id int REFERENCES sales.orders);
+        CREATE TABLE sales.omitted(id int);
+    ").await?;
+    let selected = ["sales.orders".parse()?, "sales.shipments".parse()?];
+    let (source_lease, result) = tokio::time::timeout(
+        Duration::from_secs(15),
+        PlannerChild::start(
+            planner_command(None)?,
+            &connector,
+            Profile::Clone,
+            &selected,
+            Default::default(),
+        ),
+    )
+    .await??;
+    let reference = archive::stock(&db, source_lease.snapshot_id(), true, &[])?;
+    let plan = result.actions;
+    for (entries, stock) in [
+        (&plan.pre_data, &reference.pre_data),
+        (&plan.post_data, &reference.post_data),
+    ] {
+        let mut ordered = stock.iter();
+        for entry in entries {
+            assert!(
+                ordered.any(|candidate| candidate == entry),
+                "changed or reordered entry: {entry:?}"
+            );
+        }
+    }
+    let all: Vec<_> = plan.pre_data.iter().chain(&plan.post_data).collect();
+    let mut prereq_names: Vec<_> = all
+        .iter()
+        .filter(|e| plan.prerequisite_table_ids.contains(&e.id))
+        .map(|e| e.tag.as_slice())
+        .collect();
+    prereq_names.sort();
+    assert_eq!(prereq_names, [b"customers".as_slice(), b"rates"]);
+    assert_eq!(
+        all.iter()
+            .filter(|e| e.description == b"FK CONSTRAINT")
+            .count(),
+        3
+    );
+    assert!(
+        all.iter()
+            .any(|e| e.description == b"ACL" && e.tag.as_slice().ends_with(b"orders.id"))
+    );
+    assert!(
+        all.iter().any(
+            |e| e.description == b"COMMENT" && e.tag.as_slice().ends_with(b"orders_normalized")
+        )
+    );
+    assert!(!all.iter().any(|e| e.tag == b"omitted"
+        || e.tag == b"unrelated_customer_index"
+        || e.namespace.as_deref() == Some(b"public") && e.tag == b"orders"));
+
+    let dst = target.connector().await?.connect().await?;
+    for entry in &all {
+        // The fixture target database and its owner already exist.
+        if entry.description != b"DATABASE"
+            && let Some(sql) = &entry.definition
+        {
+            dst.client()
+                .batch_execute(std::str::from_utf8(sql)?)
+                .await?;
+        }
+    }
+    let counts = dst.client().query_one("SELECT
+        (SELECT count(*) FROM pg_constraint WHERE connamespace = 'sales'::regnamespace AND contype='f'),
+        pg_get_serial_sequence('sales.orders','id') IS NOT NULL,
+        to_regclass('sales.orders_normalized') IS NOT NULL,
+        to_regclass('sales.rates_pkey') IS NULL", &[]).await?;
+    assert_eq!(counts.get::<i64, _>(0), 3);
+    assert!(counts.get::<bool, _>(1) && counts.get::<bool, _>(2) && counts.get::<bool, _>(3));
+    source_lease.finish().await
+}
+
+#[tokio::test]
+async fn selective_clone_preserves_nested_partition_routing() -> Result<()> {
+    let (db, target) = tokio::try_join!(
+        PostgresTestDatabase::start_pg18(),
+        PostgresTestDatabase::start_pg18()
+    )?;
+    let connector = db.connector().await?;
+    connector
+        .connect()
+        .await?
+        .client()
+        .batch_execute(
+            "
+        CREATE TABLE events (id int PRIMARY KEY) PARTITION BY RANGE(id);
+        CREATE TABLE decade PARTITION OF events FOR VALUES FROM (0) TO (10) PARTITION BY LIST(id);
+        CREATE TABLE three PARTITION OF decade FOR VALUES IN (3);
+        CREATE TABLE remainder PARTITION OF events DEFAULT;
+        CREATE TABLE unrelated(id int);
+    ",
+        )
+        .await?;
+    let (source_lease, result) = PlannerChild::start(
+        planner_command(None)?,
+        &connector,
+        Profile::Clone,
+        &["public.events".parse()?],
+        Default::default(),
+    )
+    .await?;
+    assert!(result.actions.prerequisite_table_ids.is_empty());
+    let dst = target.connector().await?.connect().await?;
+    for entry in result
+        .actions
+        .pre_data
+        .iter()
+        .chain(&result.actions.post_data)
+    {
+        assert_ne!(entry.tag, b"unrelated");
+        if entry.description != b"DATABASE"
+            && let Some(sql) = &entry.definition
+        {
+            dst.client()
+                .batch_execute(std::str::from_utf8(sql)?)
+                .await?;
+        }
+    }
+    dst.client()
+        .batch_execute("INSERT INTO public.events VALUES (3), (12)")
+        .await?;
+    let row = dst
+        .client()
+        .query_one(
+            "SELECT
+        (SELECT count(*) FROM public.three), (SELECT count(*) FROM public.remainder),
+        (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.events_pkey'::regclass)",
+            &[],
+        )
+        .await?;
+    assert_eq!(row.get::<i64, _>(0), 1);
+    assert_eq!(row.get::<i64, _>(1), 1);
+    assert!(row.get::<bool, _>(2));
+    source_lease.finish().await
+}

@@ -32,6 +32,10 @@ impl Connector {
         })
     }
 
+    pub(crate) fn resolved_conninfo(&self) -> &std::ffi::CStr {
+        &self.options.conninfo
+    }
+
     pub async fn connect(&self) -> Result<Session> {
         let connection = tokio::time::timeout(
             self.options.timeout,

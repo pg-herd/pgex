@@ -1,7 +1,7 @@
 FROM rust:1.99.1-alpine3.24 AS build
 ARG TARGETARCH
 WORKDIR /build
-RUN apk add --no-cache build-base clang-dev pkgconf libpq-dev
+RUN apk add --no-cache build-base clang-dev pkgconf libpq-dev openssl-dev bison flex git perl
 # Build tools such as bindgen must be able to load libclang, and the executable
 # uses Alpine's shared libpq. Apply this to host build tools as well as pgex.
 ENV RUSTFLAGS="-C target-feature=-crt-static" \

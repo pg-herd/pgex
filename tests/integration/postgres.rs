@@ -88,15 +88,23 @@ impl PostgresTestDatabase {
     }
 
     pub(super) async fn start() -> Result<Self> {
+        Self::start_with_image("17.12-bookworm", Some("PGEX_TEST_POSTGRES_BIN")).await
+    }
+
+    pub(super) async fn start_pg18() -> Result<Self> {
+        Self::start_with_image("18.7-bookworm", Some("PGEX_TEST_PG18_SERVER_BIN")).await
+    }
+
+    pub(super) async fn start_with_image(tag: &str, native_bin: Option<&str>) -> Result<Self> {
         let mut password_bytes = [0; 16];
         getrandom::fill(&mut password_bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
         let password = format!("{:032x}", u128::from_be_bytes(password_bytes));
 
-        if let Some(bin) = std::env::var_os("PGEX_TEST_POSTGRES_BIN") {
+        if let Some(bin) = native_bin.and_then(std::env::var_os) {
             return native::start(std::path::Path::new(&bin), password).await;
         }
 
-        let container = GenericImage::new("postgres", "17.12-bookworm")
+        let container = GenericImage::new("postgres", tag)
             .with_exposed_port(POSTGRES_PORT.tcp())
             .with_entrypoint("sh")
             .with_wait_for(WaitFor::message_on_stdout(
@@ -106,6 +114,7 @@ impl PostgresTestDatabase {
                 "database system is ready to accept connections",
             ))
             .with_cmd(["-ec", TLS_ENTRYPOINT])
+            .with_env_var("PGDATA", "/tmp/pgex-test-data")
             .with_env_var("POSTGRES_USER", "pgex_test")
             .with_env_var("POSTGRES_DB", "pgex_snapshot_test")
             .with_env_var("POSTGRES_PASSWORD", &password)

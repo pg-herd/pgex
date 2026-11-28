@@ -1,6 +1,7 @@
 mod catalog;
 mod cli;
 mod connection;
+mod planner_child;
 mod postgres;
 mod program;
 mod snapshot;

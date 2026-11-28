@@ -1,0 +1,76 @@
+use anyhow::{Context, Result, ensure};
+use pg_dump_planner::{Profile, SchemaPlan, SourceTableLayout};
+use prost::Message;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+// The child inherits the write end of the planner reply pipe on this descriptor.
+pub(super) const PLANNER_REPLY_FD: i32 = 3;
+
+#[derive(Message)]
+pub(super) struct Startup {
+    #[prost(bool, tag = "4")]
+    pub(super) standby: bool,
+    #[prost(enumeration = "Profile", tag = "5")]
+    pub(super) profile: i32,
+    #[prost(uint32, repeated, tag = "6")]
+    pub(super) selected: Vec<u32>,
+    // Resolved credentials travel only through the private startup pipe.
+    #[prost(string, tag = "2")]
+    pub(super) conninfo: String,
+    #[prost(string, tag = "3")]
+    pub(super) snapshot: String,
+}
+
+#[derive(Message)]
+pub(super) struct FinishedPlan {
+    #[prost(message, required, tag = "1")]
+    pub(super) actions: SchemaPlan,
+    #[prost(fixed64, tag = "2")]
+    pub(super) startup_received: u64,
+    #[prost(fixed64, tag = "3")]
+    pub(super) connected: u64,
+    #[prost(fixed64, tag = "4")]
+    pub(super) discovery_start: u64,
+    #[prost(fixed64, tag = "5")]
+    pub(super) sort_start: u64,
+    #[prost(fixed64, tag = "6")]
+    pub(super) actions_start: u64,
+    #[prost(fixed64, tag = "7")]
+    pub(super) actions_ready: u64,
+    #[prost(message, repeated, tag = "8")]
+    pub(super) table_layouts: Vec<SourceTableLayout>,
+}
+
+#[derive(Message)]
+pub(super) struct ReleaseSourceLocks {}
+
+pub(super) async fn write_message(
+    out: &mut (impl AsyncWrite + Unpin),
+    msg: &impl Message,
+) -> Result<()> {
+    let bytes = msg.encode_to_vec();
+    out.write_u64(bytes.len() as u64).await?;
+    out.write_all(&bytes).await?;
+    Ok(out.flush().await?)
+}
+
+pub(super) async fn read_frame<M: Message + Default>(
+    input: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<M>> {
+    let mut header = [0; 8];
+    if input.read(&mut header[..1]).await? == 0 {
+        return Ok(None);
+    }
+    input
+        .read_exact(&mut header[1..])
+        .await
+        .context("Incomplete planner frame header")?;
+    let len = u64::from_be_bytes(header);
+    let mut bytes = Vec::new();
+    input.take(len).read_to_end(&mut bytes).await?;
+    ensure!(
+        bytes.len() as u64 == len,
+        "Incomplete planner frame payload"
+    );
+    Ok(Some(M::decode(bytes.as_slice())?))
+}

@@ -16,6 +16,9 @@ pub struct SourceTableLayout {
     pub relation_kind: u32,
     #[prost(message, repeated, tag = "5")]
     pub columns: Vec<SourceColumnLayout>,
+    /// The PostgreSQL relpersistence byte ('p' for permanent, 'u' for unlogged).
+    #[prost(uint32, tag = "6")]
+    pub relation_persistence: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -63,6 +66,7 @@ pub(crate) struct TableLayoutView {
     column_count: usize,
     relation_oid: u32,
     relation_kind: c_char,
+    relation_persistence: c_char,
 }
 
 pub(crate) unsafe extern "C" fn receive(context: *mut c_void, layout: *const TableLayoutView) {
@@ -80,6 +84,7 @@ pub(crate) unsafe extern "C" fn receive(context: *mut c_void, layout: *const Tab
         schema: copy(layout.schema),
         name: copy(layout.name),
         relation_kind: u32::from(layout.relation_kind as u8),
+        relation_persistence: u32::from(layout.relation_persistence as u8),
         columns: columns
             .iter()
             .map(|column| SourceColumnLayout {

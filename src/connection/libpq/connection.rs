@@ -40,6 +40,12 @@ unsafe extern "C" fn receive(context: *mut c_void, result: *const pq_sys::PGresu
 }
 
 impl PgConnection {
+    /// Borrow the libpq pointer. This connection retains ownership.
+    /// Callers must hold exclusive access whenever they use the pointer.
+    pub(crate) fn as_raw(&mut self) -> NonNull<pq_sys::PGconn> {
+        self.raw
+    }
+
     pub(in crate::connection) async fn connect(conninfo: &CStr) -> Result<Self, Error> {
         let mut connection = {
             let raw = NonNull::new(unsafe { pq_sys::PQconnectStart(conninfo.as_ptr()) })

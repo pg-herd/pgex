@@ -38,7 +38,7 @@ pub struct NativePlan {
 /// Call exactly once inside a disposable planner process. Upstream can exit.
 /// The connection must be live, outside a transaction and exclusively borrowed
 /// through this call. The planner starts a transaction and leaves it open.
-pub unsafe fn child_plan(
+pub unsafe fn discover_and_plan_schema(
     standby: bool,
     profile: Profile,
     selected: &[u32],
@@ -46,7 +46,7 @@ pub unsafe fn child_plan(
     snapshot: &CStr,
 ) -> NativePlan {
     unsafe extern "C" {
-        fn pgex_child_plan(
+        fn pgex_discover_and_plan_schema(
             settings: *const Settings,
             connection: *mut pq_sys::PGconn,
             ctx: *mut c_void,
@@ -69,7 +69,7 @@ pub unsafe fn child_plan(
     let mut archive = selection::Archive::default();
     let (mut discovery_start, mut sort_start, mut actions_start) = (0, 0, 0);
     unsafe {
-        pgex_child_plan(
+        pgex_discover_and_plan_schema(
             &settings,
             connection.as_ptr(),
             (&raw mut archive).cast(),

@@ -1,0 +1,225 @@
+//! Parent-side lifecycle of the schema planner process.
+
+use super::{
+    lease::CloneSourceLease,
+    protocol::{
+        FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, Startup, read_frame, write_message,
+    },
+    setup::{self, selected_table_oids},
+    timing::{PlannerTiming, monotonic_ns},
+};
+use crate::{connection::Connector, snapshot::SnapshotTimeouts, table::QualifiedTable};
+use anyhow::{Context, Result, bail, ensure};
+use pg_dump_planner::{Profile, SchemaPlan, SourceTableLayout};
+use std::{
+    io::{self, Write, pipe},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    net::unix::pipe::Receiver,
+    process::{Child, ChildStderr, ChildStdin, Command},
+    task::JoinHandle,
+};
+
+pub struct Planned {
+    pub actions: SchemaPlan,
+    /// Ordinary and partitioned tables inspected during discovery.
+    pub table_layouts: Vec<SourceTableLayout>,
+    pub timing: PlannerTiming,
+    pub backend_pid: i32,
+}
+
+pub struct PlannerChild {
+    process: Child,
+    requests: ChildStdin,
+    replies: Receiver,
+}
+
+impl PlannerChild {
+    /// Export a source snapshot in the parent, then start the planner child.
+    ///
+    /// The child imports that snapshot in its own read-only transaction.
+    /// pg_dump takes `ACCESS SHARE` locks during discovery, which can include
+    /// tables outside a selective clone's final plan.
+    ///
+    /// The child returns the plan while its transaction is still open. Keep the
+    /// returned lease until the last source COPY finishes.
+    pub async fn start(
+        command: Command,
+        connector: &Connector,
+        profile: Profile,
+        tables: &[QualifiedTable],
+        exporter_timeouts: SnapshotTimeouts,
+    ) -> Result<(CloneSourceLease, Planned)> {
+        let started = monotonic_ns();
+        let exporter = connector.connect().await?;
+        let connected = monotonic_ns();
+        let state = setup::setup(&exporter, exporter_timeouts).await?;
+        let configured = monotonic_ns();
+        let selected = selected_table_oids(&exporter, tables).await?;
+        let selection_done = monotonic_ns();
+        let (reply_reader, reply_writer) = pipe()?;
+        let mut process = spawn(command, reply_writer.as_fd())?;
+        drop(reply_writer);
+        let mut planner_child = Self {
+            requests: process.stdin.take().expect("piped stdin"),
+            replies: Receiver::from_owned_fd(reply_reader.into())?,
+            process,
+        };
+        write_message(
+            &mut planner_child.requests,
+            &Startup {
+                standby: state.standby,
+                profile: profile as i32,
+                selected,
+                conninfo: connector.resolved_conninfo().to_str()?.to_owned(),
+                snapshot: state.snapshot.clone(),
+            },
+        )
+        .await?;
+        let diagnostics = tokio::spawn(read_diagnostics(
+            planner_child.process.stderr.take().expect("piped stderr"),
+        ));
+        let finished_plan: FinishedPlan = match read_frame(&mut planner_child.replies)
+            .await
+            .and_then(|reply| reply.context("Incomplete planner frame header"))
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                let _ = planner_child.process.kill().await;
+                let diagnostics = diagnostics.await??;
+                return Err(if diagnostics.is_empty() {
+                    error
+                } else {
+                    error.context(diagnostics)
+                });
+            }
+        };
+        let decoded_at = monotonic_ns();
+        if let Some(status) = planner_child.process.try_wait()? {
+            check_exit(status, diagnostics).await?;
+            bail!("Schema planner exited before source locks were released");
+        }
+        ensure!(
+            [
+                selection_done,
+                finished_plan.startup_received,
+                finished_plan.connected,
+                finished_plan.discovery_start,
+                finished_plan.sort_start,
+                finished_plan.actions_start,
+                finished_plan.actions_ready,
+                decoded_at
+            ]
+            .is_sorted(),
+            "Invalid planner reply milestones"
+        );
+        let mut process = planner_child.process;
+        // Reap the child even when the lease is dropped and closes its request pipe.
+        let child_exit =
+            tokio::spawn(async move { check_exit(process.wait().await?, diagnostics).await });
+        let source_lease = CloneSourceLease {
+            requests: planner_child.requests,
+            child_exit,
+            exporter,
+            snapshot_id: state.snapshot,
+        };
+        let plan = Planned {
+            actions: finished_plan.actions,
+            table_layouts: finished_plan.table_layouts,
+            timing: PlannerTiming {
+                stages: [
+                    ("parent_connect", connected - started),
+                    ("parent_setup_export", configured - connected),
+                    ("table_selection", selection_done - configured),
+                    (
+                        "child_launch_startup",
+                        finished_plan.startup_received - selection_done,
+                    ),
+                    (
+                        "child_connect",
+                        finished_plan.connected - finished_plan.startup_received,
+                    ),
+                    (
+                        "child_setup_import",
+                        finished_plan.discovery_start - finished_plan.connected,
+                    ),
+                    (
+                        "discovery",
+                        finished_plan.sort_start - finished_plan.discovery_start,
+                    ),
+                    (
+                        "sort",
+                        finished_plan.actions_start - finished_plan.sort_start,
+                    ),
+                    (
+                        "build_actions",
+                        finished_plan.actions_ready - finished_plan.actions_start,
+                    ),
+                    ("return_decode", decoded_at - finished_plan.actions_ready),
+                ]
+                .map(|(stage, ns)| (stage, Duration::from_nanos(ns))),
+                through_plan: Duration::from_nanos(decoded_at - started),
+            },
+            backend_pid: state.backend_pid,
+        };
+        Ok((source_lease, plan))
+    }
+}
+
+pub(super) async fn release_source_locks(
+    mut requests: ChildStdin,
+    child_exit: JoinHandle<Result<()>>,
+) -> Result<()> {
+    let sent = write_message(&mut requests, &ReleaseSourceLocks {}).await;
+    drop(requests);
+    child_exit.await??;
+    sent.context("Send ReleaseSourceLocks to schema planner")
+}
+
+fn spawn(mut command: Command, reply_fd: BorrowedFd<'_>) -> io::Result<Child> {
+    let reply_fd = reply_fd.as_raw_fd();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(reply_fd, PLANNER_REPLY_FD) < 0
+                || libc::fcntl(PLANNER_REPLY_FD, libc::F_SETFD, 0) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+async fn read_diagnostics(mut stderr: ChildStderr) -> Result<String> {
+    let mut buffer = [0; 4096];
+    let mut diagnostic = Vec::new();
+    loop {
+        let count = stderr.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        std::io::stderr().write_all(&buffer[..count]).ok();
+        let keep = count.min(8192 - diagnostic.len());
+        diagnostic.extend_from_slice(&buffer[..keep]);
+    }
+    Ok(String::from_utf8_lossy(&diagnostic).trim().to_owned())
+}
+
+async fn check_exit(status: ExitStatus, diagnostics: JoinHandle<Result<String>>) -> Result<()> {
+    let diagnostics = diagnostics.await??;
+    ensure!(
+        status.success(),
+        "Schema planner exited with {status}: {diagnostics}"
+    );
+    Ok(())
+}

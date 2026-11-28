@@ -14,15 +14,16 @@ entries, their prerequisites, and source table layouts to Rust. Rust copies
 that data while the catalog structs stay in C.
 
 Call the native planner once in a disposable process, as documented on
-`child_plan()`. Upstream can exit on errors. On success it leaves the read
-transaction open so its source table locks can still protect COPY.
+`discover_and_plan_schema()`. Upstream can exit on errors. On success it leaves
+the read transaction open so its source table locks can still protect COPY.
 
 ## Build and test
 
 Building the crate requires Git, a C toolchain, Make, Bison, Flex, OpenSSL
-headers, and libpq. Non-Apple targets also use `objcopy`. Cargo fetches the
-pinned PostgreSQL revision, verifies the vendored files against it, and builds
-the frontend libraries and stock reference executable. The default caches are
+headers, and libpq. Non-Apple targets also use `objcopy`. On the first Cargo
+build, `build.rs` fetches the pinned PostgreSQL revision, verifies the vendored
+files, and invokes PostgreSQL's `configure` and `make` to build the frontend
+libraries and stock reference tools. The default caches are
 `target/pg-dump-source` and `target/pg-dump-build`. Use `PG_DUMP_SOURCE` for an
 existing checkout at the pinned revision or `PG_DUMP_BUILD` for a separate
 native build directory.

@@ -11,4 +11,5 @@ pub use lease::{
 };
 pub(crate) use session::SnapshotReadSessions;
 pub use session::SnapshotReaders;
+pub(crate) use transaction::configure_timeouts;
 pub use transaction::{SnapshotTimeouts, SourceReadMode};

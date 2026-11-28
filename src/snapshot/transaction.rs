@@ -51,7 +51,10 @@ pub(super) async fn begin_read_transaction(
     Ok(())
 }
 
-async fn configure_timeouts(session: &Session, timeouts: SnapshotTimeouts) -> Result<()> {
+pub(crate) async fn configure_timeouts(
+    session: &Session,
+    timeouts: SnapshotTimeouts,
+) -> Result<()> {
     let transaction_ms = i32::try_from(timeouts.transaction_ms)
         .context("transaction_timeout must fit in a PostgreSQL integer")?;
     let idle_ms = i32::try_from(timeouts.idle_in_transaction_ms)
