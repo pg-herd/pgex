@@ -60,12 +60,13 @@ jobs:
         run: |
           toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$toolchain" --profile minimal --target "$RUST_TARGET"
-          brew install libpq postgresql@17
-          native_cache_key=$(brew list --versions libpq openssl@3 postgresql@17 | shasum -a 256 | awk '{print $1}')
+          brew install libpq postgresql@17 postgresql@18
+          native_cache_key=$(brew list --versions libpq openssl@3 postgresql@17 postgresql@18 | shasum -a 256 | awk '{print $1}')
           {
             echo "PQ_LIB_DIR=$(brew --prefix libpq)/lib"
             echo "LIBCLANG_PATH=$(dirname "$(xcrun --find clang)")/../lib"
             echo "PGEX_TEST_POSTGRES_BIN=$(brew --prefix postgresql@17)/bin"
+            echo "PGEX_TEST_PG18_SERVER_BIN=$(brew --prefix postgresql@18)/bin"
             echo "NATIVE_CACHE_KEY=$native_cache_key"
           } >> "$GITHUB_ENV"
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
@@ -82,21 +83,15 @@ jobs:
             release-${{ matrix.target }}-${{ env.NATIVE_CACHE_KEY }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
             release-${{ matrix.target }}-${{ env.NATIVE_CACHE_KEY }}-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - name: Build pgex and install the matching PostgreSQL test server
-        if: runner.os == 'macOS'
-        run: |
-          cargo build --release --locked --target "$RUST_TARGET"
-          make -j4 -C target/pg-dump-build install
-          echo "PGEX_TEST_PG18_SERVER_BIN=$GITHUB_WORKSPACE/target/pg-dump-build/install/bin" >> "$GITHUB_ENV"
-
       - name: Run the full macOS test suite
         if: runner.os == 'macOS'
-        run: cargo test --locked --target "$RUST_TARGET" -- --test-threads=2
+        run: cargo test --workspace --locked --target "$RUST_TARGET" -- --test-threads=2
 
-      - name: Check macOS runtime dependencies
+      - name: Build and check macOS runtime dependencies
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          cargo build --release --locked --target "$RUST_TARGET"
           mkdir -p release-output
           cp "target/$RUST_TARGET/release/pgex" release-output/
           bash release/check-macos-linkage.sh release-output/pgex | tee release-output/runtime-dependencies.txt

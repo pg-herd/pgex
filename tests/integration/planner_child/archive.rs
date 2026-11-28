@@ -43,7 +43,6 @@ pub(super) fn stock(
     tables: &[&str],
 ) -> Result<SchemaPlan> {
     let binary = std::env::var_os("PGEX_TEST_PG18_BIN")
-        .or_else(|| std::env::var_os("PGEX_TEST_PG18_SERVER_BIN"))
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/pg-dump-build/install/bin")

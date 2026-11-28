@@ -60,20 +60,8 @@ starts disposable instances from the pinned `postgres:17.12-bookworm` and
 `postgres:18.7-bookworm` images, generates TLS certificates and passwords, and
 removes the containers afterward.
 
-On macOS, the same tests can start disposable native PostgreSQL instances instead:
+Planner comparisons use the pinned reference `pg_dump` built by Cargo.
 
-```sh
-brew install postgresql@17
-cargo build --locked
-make -j4 -C target/pg-dump-build install
-export PGEX_TEST_POSTGRES_BIN="$(brew --prefix postgresql@17)/bin"
-export PGEX_TEST_PG18_SERVER_BIN="$PWD/target/pg-dump-build/install/bin"
-cargo test --workspace --locked -- --test-threads=2
-```
-
-This does not use a running PostgreSQL service. Each test initializes its own data
-directory, certificate, password, and port, and stops its server on cleanup. An
-invalid native PostgreSQL path fails the test.
 `PGEX_TEST_BINARY` optionally selects the executable used by CLI integration
 tests, so release checks can exercise the optimized binary without compiling an
 optimized version of every test.
@@ -119,7 +107,8 @@ The [release workflow](.github/workflows/release.yml) uses the shared
 All five targets run the full Rust suite using normal test builds before
 publication, including rollback and exporter-disconnect tests. Tests run natively
 on the corresponding architecture. The macOS runner uses temporary native
-PostgreSQL 17 instances; Linux test runners use disposable Docker databases.
+PostgreSQL 17 and 18 instances from Homebrew. Linux test runners use disposable
+Docker databases.
 
 All targets use the pinned Rust toolchain and `Cargo.lock`. GNU Linux jobs use
 [release/linux.Dockerfile](release/linux.Dockerfile) and check the executable in a
