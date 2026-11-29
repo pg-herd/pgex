@@ -96,28 +96,69 @@ impl PostgresTestDatabase {
     }
 
     pub(super) async fn start_with_image(tag: &str, native_bin: Option<&str>) -> Result<Self> {
+        Self::start_cluster(tag, native_bin, None).await
+    }
+
+    /// Start from a clean shutdown checkpoint in physical hot standby mode.
+    pub(super) async fn start_standby(seed_sql: &str) -> Result<Self> {
+        Self::start_cluster(
+            "17.12-bookworm",
+            Some("PGEX_TEST_POSTGRES_BIN"),
+            Some(seed_sql),
+        )
+        .await
+    }
+
+    async fn start_cluster(
+        tag: &str,
+        native_bin: Option<&str>,
+        standby_seed: Option<&str>,
+    ) -> Result<Self> {
         let mut password_bytes = [0; 16];
         getrandom::fill(&mut password_bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
         let password = format!("{:032x}", u128::from_be_bytes(password_bytes));
 
         if let Some(bin) = native_bin.and_then(std::env::var_os) {
-            return native::start(std::path::Path::new(&bin), password).await;
+            let database = native::start(std::path::Path::new(&bin), password).await?;
+            if let Some(sql) = standby_seed {
+                let session = database.connector().await?.connect().await?;
+                session.client().batch_execute(sql).await?;
+                session.close().await;
+                if let Backend::Native(server) = &database.backend {
+                    server.restart_as_standby().await?;
+                }
+            }
+            return Ok(database);
         }
 
-        let container = GenericImage::new("postgres", tag)
+        let mut image = GenericImage::new("postgres", tag)
             .with_exposed_port(POSTGRES_PORT.tcp())
             .with_entrypoint("sh")
             .with_wait_for(WaitFor::message_on_stdout(
                 "PostgreSQL init process complete",
             ))
-            .with_wait_for(WaitFor::message_on_stderr(
-                "database system is ready to accept connections",
-            ))
+            .with_wait_for(WaitFor::message_on_stderr(if standby_seed.is_some() {
+                "database system is ready to accept read-only connections"
+            } else {
+                "database system is ready to accept connections"
+            }))
             .with_cmd(["-ec", TLS_ENTRYPOINT])
             .with_env_var("PGDATA", "/tmp/pgex-test-data")
             .with_env_var("POSTGRES_USER", "pgex_test")
             .with_env_var("POSTGRES_DB", "pgex_snapshot_test")
-            .with_env_var("POSTGRES_PASSWORD", &password)
+            .with_env_var("POSTGRES_PASSWORD", &password);
+        if let Some(sql) = standby_seed {
+            image = image
+                .with_copy_to(
+                    "/docker-entrypoint-initdb.d/01-seed.sql",
+                    sql.as_bytes().to_vec(),
+                )
+                .with_copy_to(
+                    "/docker-entrypoint-initdb.d/02-standby.sh",
+                    b"touch \"$PGDATA/standby.signal\"\n".to_vec(),
+                );
+        }
+        let container = image
             .start()
             .await
             .context("Start the PostgreSQL test container (requires a running Docker engine)")?;
@@ -150,4 +191,23 @@ impl PostgresTestDatabase {
 
 pub(super) fn sql_state(error: &pgex::connection::Error) -> Option<std::borrow::Cow<'_, str>> {
     error.as_database_error().and_then(|error| error.code())
+}
+
+#[tokio::test]
+async fn standby_fixture_starts_in_recovery_and_reads_seeded_rows() -> Result<()> {
+    use pgex::connection::Row;
+
+    let standby = PostgresTestDatabase::start_standby(
+        "CREATE TABLE standby_seed (id integer PRIMARY KEY);
+         INSERT INTO standby_seed VALUES (42);",
+    )
+    .await?;
+    let session = standby.connector().await?.connect().await?;
+    let row = session
+        .client()
+        .query_one("SELECT pg_is_in_recovery(), id FROM standby_seed", &[])
+        .await?;
+    assert!(row.try_get::<bool, _>(0)?);
+    assert_eq!(row.try_get::<i32, _>(1)?, 42);
+    Ok(())
 }

@@ -21,6 +21,21 @@ pub(super) struct NativePostgres {
 }
 
 impl NativePostgres {
+    pub(super) async fn restart_as_standby(&self) -> Result<()> {
+        let data = self.directory.path().join("data");
+        tokio::fs::write(data.join("standby.signal"), b"").await?;
+        run(
+            Command::new(&self.pg_ctl)
+                .arg("-D")
+                .arg(data)
+                .arg("-l")
+                .arg(&self.log)
+                .args(["restart", "-m", "fast", "-w", "-t", "30"]),
+            "Restart fixture in hot standby",
+        )
+        .await
+    }
+
     pub(super) async fn stderr(&self) -> Result<String> {
         Ok(tokio::fs::read_to_string(&self.log).await?)
     }
