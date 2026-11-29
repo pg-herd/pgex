@@ -1,0 +1,15 @@
+{
+  "configurations": [
+    {
+      "name": "pgex",
+      "includePath": [
+        "${workspaceFolder}/crates/pg-dump-planner/native/upstream/src/bin/pg_dump",
+        "${workspaceFolder}/target/pg-dump-build/src/include",
+        "${workspaceFolder}/target/pg-dump-source/src/include",
+        "${workspaceFolder}/target/pg-dump-source/src/interfaces/libpq"
+      ],
+      "defines": ["FRONTEND"]
+    }
+  ],
+  "version": 4
+}
