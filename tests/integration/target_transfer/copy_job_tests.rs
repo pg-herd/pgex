@@ -70,7 +70,7 @@ async fn sync_copies_all_hash_partitions_through_the_root() -> Result<()> {
     src.client()
         .batch_execute("INSERT INTO events SELECT generate_series(1,100)")
         .await?;
-    // The current sync runner supplies only the root. It must still read every descendant.
+    // Selecting the root must copy every descendant.
     let output = sync.output().await?;
     assert!(
         output.status.success(),
@@ -116,6 +116,7 @@ async fn physical_table_job_excludes_inherited_rows_on_both_sides() -> Result<()
                 columns: vec!["id".into()],
                 copy_filter: None,
                 delete_filter: None,
+                dump_filter: None,
             }),
         ),
     )

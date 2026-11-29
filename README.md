@@ -47,11 +47,14 @@ pgex \
   --tables public.orders,public.order_items
 ```
 
-This refreshes every row in the two destination tables. Omit `--tables` to select
-all ordinary source tables and partition roots in non-system schemas. A successful
-run prints `Sync complete.`
+This refreshes every row in the two destination tables. Selecting a partitioned
+table includes its leaf partitions. Each leaf normally copies to the matching
+destination partition. Hash partitions load through the destination root, where
+PostgreSQL routes each row. Omit `--tables` to copy all eligible
+tables and leaf partitions in non-system schemas. A successful run prints
+`Sync complete.`
 
-Source and destination layouts are checked before copying. See
+PostgreSQL checks incoming values against the destination columns during COPY. See
 [Refresh behavior](#refresh-behavior) for transaction and failure behavior.
 
 ## Install
@@ -402,11 +405,12 @@ pgex --config pgex.yml \
 
 This changes the tenant value and worker count and explicitly disables append mode.
 
-For each source table, pgex chooses exactly one condition, in this order:
+For each source table, pgex chooses one configured condition in this order:
 
 1. The table's own `where`, written inline in `tables` or under `table_filters`.
    If it includes `has_column`, the named source column must exist for this
-   condition to apply. Specifying both forms for the same table is an error.
+   condition to apply. An implicitly selected partition can use its closest
+   applicable partition parent rule. Specifying both forms for the same table is an error.
 2. The first matching `copy_rules.table_rules` entry, in YAML order.
 3. The shared `copy_rules.where` condition.
 4. No condition, selecting all rows.
@@ -419,7 +423,8 @@ the selected set are rejected.
 
 An explicit `target.delete_where` applies only to the destination, independently
 of `has_column`. It can also be the table's only setting. When it is omitted,
-DELETE uses the effective source condition. `skip_delete` skips deletion, while
+DELETE uses an applicable partition parent override or the effective source
+condition. Use unqualified column names in inherited partition rules. `skip_delete` skips deletion, while
 `truncate` replaces it with whole-table truncation and takes priority over
 `skip_delete`.
 
@@ -436,6 +441,24 @@ setting will replace it. Parameter values are checked for all conditions retaine
 after merging, including rules that might not match a table in this run.
 YAML parameter values used only by tables omitted through `--tables` may stay in the file.
 
+#### Extension configuration tables
+
+Some extensions install initial rows in configuration tables that also hold
+user-added rows. An extension can give pg_dump a filter that selects only the
+rows to copy. Pgex combines that filter with any configured source condition.
+
+During a delete-and-copy refresh, pgex skips a table with an active extension
+filter unless it has an explicit destination `delete_where` condition. Pgex
+reports the skip and continues with the other tables. An explicit delete
+condition applies as written and can delete rows installed by the extension.
+`--target-skip-delete` appends the filtered rows. `--target-truncate` skips
+tables with an active extension filter because it clears the whole table.
+
+Use `--ignore-extension-config-dump-filter` or set
+`copy_rules.ignore_extension_config_dump_filter: true` to ignore the
+extension's filter for selected tables. This allows copying extension-installed
+rows. Configured source and destination filters still apply.
+
 ## Refresh behavior
 
 ### Snapshots and locks
@@ -443,7 +466,8 @@ YAML parameter values used only by tables omitted through `--tables` may stay in
 The default `shared` snapshot reads all source tables from one point in time.
 With `per-statement`, each source COPY sees its own snapshot and different tables
 can reflect different commits. The planner child discovers the source tables
-with pg_dump and holds their `ACCESS SHARE` locks through COPY.
+with pg_dump and holds their `ACCESS SHARE` locks until the last source COPY
+finishes. On a physical standby, sync skips unlogged tables.
 
 Set `--source-lock-wait-timeout-ms` or `source.lock_wait_timeout_ms` to bound
 each lock wait throughout source schema discovery. PostgreSQL applies the limit
@@ -463,8 +487,9 @@ incoming values against the destination column definitions during COPY.
 ### Transactions and parallelism
 
 Pgex copies whole tables in parallel, using 8 workers by default. Concurrency is
-capped by the source reader limit, also 8 by default. The source coordinator and,
-when enabled, destination table locks each use an additional connection.
+capped by the source reader limit, also 8 by default. The source planner exports
+the snapshot on its own connection. Optional destination table locks use a
+separate connection.
 
 Each worker groups tables into a transaction. It keeps adding tables while its
 actual copied payload is below 32 MiB, then commits before taking another table.
@@ -473,7 +498,7 @@ with `--target-commit-group-mib`.
 
 A failed transaction rolls back that group's deletes and copies. Earlier committed
 groups remain applied; the entire run is not a single destination transaction.
-Loss of the source coordinator session stops the workers and rolls back their
+Loss of the source planner session stops the workers and rolls back their
 unfinished destination transactions.
 
 ### Append and truncate
@@ -481,6 +506,13 @@ unfinished destination transactions.
 `--target-skip-delete` appends the selected source rows without removing existing
 destination rows. Inserts still obey constraints, so duplicate keys can fail the
 transaction. This is an append operation, not an upsert.
+
+For hash partitioning, pgex reads the source leaves you select and loads their
+rows through the destination root. Pgex runs DELETE once at that root. With a
+DELETE condition, it removes matching rows across the destination tree. Without
+a condition, it clears the entire destination tree, even when only some source
+leaves are selected. TRUNCATE includes the destination root in the single pre-COPY statement.
+COPY then reloads only the selected source leaves.
 
 Try the [hash partition sync example](examples/hash-partition-sync.yml) against
 two disposable databases. The test reads that file and prints the source rows
@@ -518,9 +550,9 @@ server-platform support for connection polling.
 
 All four source transaction timeouts default to 0 (disabled), replacing inherited
 role defaults on those sessions. Transaction lifetime limits require PostgreSQL
-17+. The source coordinator session stays idle during transfer, so its idle
-limit must accommodate that period. Reader limits apply to metadata and transfer
-reader transactions. All millisecond settings accept 0–2,147,483,647.
+17+. The source planner session stays idle during transfer, so its idle
+limit must accommodate that period. Reader limits apply to transfer reader
+transactions. All millisecond settings accept 0–2,147,483,647.
 
 ## All options
 
@@ -549,6 +581,7 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 | --- | --- | --- |
 | `--tables TABLE_LIST` | `copy_rules.tables` | Discover source tables; explicit input is one comma-separated list with no spaces around commas. |
 | `--where PREDICATE` | `copy_rules.where` | Defaults to all rows when no table-specific filter or column rule applies. Supply a SQL expression without `WHERE`. |
+| `--ignore-extension-config-dump-filter[=BOOL]` | `copy_rules.ignore_extension_config_dump_filter` | `false`; ignore pg_dump’s row filter for extension configuration tables. |
 | `--param NAME=VALUE` | `params.NAME` | No parameter values; repeat for different names. |
 
 ### Source sessions and snapshots
@@ -560,8 +593,8 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 | `--source-row-security-off[=BOOL]` | `source.session.row_security_off` | `false`; fail statements subject to row security. |
 | `--source-lock-wait-timeout-ms N` | `source.lock_wait_timeout_ms` | `0`; maximum wait for each source lock during discovery. |
 | `--client-connection-check-interval-ms N` | `source.snapshot.client_connection_check_interval_ms` | `1000`; disconnect-check interval, 0 disables it. |
-| `--source-exporter-transaction-timeout-ms N` | `source.snapshot.exporter_timeouts.transaction_ms` | `0`; source coordinator transaction lifetime. Requires PostgreSQL 17+ when nonzero. |
-| `--source-exporter-idle-in-transaction-timeout-ms N` | `source.snapshot.exporter_timeouts.idle_in_transaction_ms` | `0`; source coordinator session's idle time inside its transaction. |
+| `--source-exporter-transaction-timeout-ms N` | `source.snapshot.exporter_timeouts.transaction_ms` | `0`; source planner transaction lifetime, including discovery. Requires PostgreSQL 17+ when nonzero. |
+| `--source-exporter-idle-in-transaction-timeout-ms N` | `source.snapshot.exporter_timeouts.idle_in_transaction_ms` | `0`; source planner session's idle time inside its transaction. |
 | `--source-reader-transaction-timeout-ms N` | `source.snapshot.reader_timeouts.transaction_ms` | `0`; each source reader transaction's lifetime. Requires PostgreSQL 17+ when nonzero. |
 | `--source-reader-idle-in-transaction-timeout-ms N` | `source.snapshot.reader_timeouts.idle_in_transaction_ms` | `0`; each source reader's idle time inside its transaction. |
 

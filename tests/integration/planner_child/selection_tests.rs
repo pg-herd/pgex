@@ -2,8 +2,11 @@ use super::{PostgresTestDatabase, archive, planner_command};
 use anyhow::Result;
 use pgex::{
     catalog::planner_child::{PlannerChild, Profile},
+    config::compiled::SourceFilterPolicy,
     connection::Row,
-    snapshot::{SnapshotOptions, SnapshotTimeouts},
+    plan::planner::{RefreshMode, plan_sync},
+    snapshot::{SnapshotOptions, SnapshotTimeouts, with_source_readers},
+    targets::{DEFAULT_COMMIT_GROUP_MIB, PostgresTarget, PostgresTargetOptions, Target},
 };
 
 #[tokio::test]
@@ -131,16 +134,12 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         assert!(export_line.contains(&child_pid));
         assert!(trace.find(lock).unwrap() < trace.find(export).unwrap());
         assert!(trace.find(inventory).unwrap() < trace.find(lock).unwrap());
+        let copy_catalog = result.copy_catalog()?;
         if profile == Profile::SchemaOnly {
-            assert!(result.copy_tables.is_empty());
+            assert!(copy_catalog.tables.is_empty());
         } else {
-            let chosen = result
-                .table_layouts
-                .iter()
-                .find(|layout| layout.name == b"chosen")
-                .expect("chosen table layout");
-            assert_eq!(result.copy_tables.len(), 1);
-            assert_eq!(result.copy_tables[0].relation_oid, chosen.relation_oid);
+            assert_eq!(copy_catalog.tables.len(), 1);
+            assert_eq!(copy_catalog.tables[0].name, selected[0]);
         }
         if !full {
             sql.batch_execute("ROLLBACK").await?;
@@ -246,6 +245,15 @@ async fn selected_clone_keeps_transitive_schema_prerequisites_in_stock_order() -
     )
     .await??;
     let reference = archive::stock(&db, source_lease.snapshot_id(), true, &[])?;
+    let copy_catalog = result.copy_catalog()?;
+    assert_eq!(
+        copy_catalog
+            .tables
+            .iter()
+            .map(|table| &table.name)
+            .collect::<Vec<_>>(),
+        selected.iter().collect::<Vec<_>>()
+    );
     let plan = result.actions;
     for (entries, stock) in [
         (&plan.pre_data, &reference.pre_data),
@@ -325,26 +333,34 @@ async fn selective_clone_preserves_nested_partition_routing() -> Result<()> {
         CREATE TABLE three PARTITION OF decade FOR VALUES IN (3);
         CREATE TABLE remainder PARTITION OF events DEFAULT;
         CREATE TABLE unrelated(id int);
+        INSERT INTO events VALUES (3), (12);
+        INSERT INTO unrelated VALUES (42);
     ",
         )
         .await?;
-    let (source_lease, result) = PlannerChild::start_with_command(
+    let options = SnapshotOptions::default();
+    let (mut source_lease, result) = PlannerChild::start_with_command(
         planner_command(None)?,
         &connector,
         Profile::Clone,
         &["public.events".parse()?],
-        &Default::default(),
+        &options,
         None,
     )
     .await?;
     assert!(result.actions.prerequisite_table_ids.is_empty());
-    let dst = target.connector().await?.connect().await?;
-    for entry in result
-        .actions
-        .pre_data
-        .iter()
-        .chain(&result.actions.post_data)
-    {
+    let catalog = result.copy_catalog()?;
+    assert_eq!(
+        catalog
+            .tables
+            .iter()
+            .map(|table| table.name.table())
+            .collect::<Vec<_>>(),
+        ["remainder", "three"]
+    );
+    let target_connector = target.connector().await?;
+    let dst = target_connector.connect().await?;
+    for entry in &result.actions.pre_data {
         assert_ne!(entry.tag, b"unrelated");
         if entry.description != b"DATABASE"
             && let Some(sql) = &entry.definition
@@ -354,20 +370,61 @@ async fn selective_clone_preserves_nested_partition_routing() -> Result<()> {
                 .await?;
         }
     }
-    dst.client()
-        .batch_execute("INSERT INTO public.events VALUES (3), (12)")
+    let row = dst
+        .client()
+        .query_one(
+            "SELECT relkind::text FROM pg_class WHERE oid = 'public.events'::regclass",
+            &[],
+        )
         .await?;
+    assert_eq!(row.get::<&str, _>(0), "p");
+    let filters = SourceFilterPolicy {
+        ignore_extension_config_dump_filter: false,
+        shared: None,
+        table_filters: Vec::new(),
+        table_rules: Vec::new(),
+    };
+    let copy_plan = plan_sync(&catalog, &filters, &[], RefreshMode::Append)?;
+    let destination = PostgresTarget::new(
+        target_connector,
+        PostgresTargetOptions {
+            no_locks: true,
+            workers: 2_usize.try_into()?,
+            commit_group_mib: DEFAULT_COMMIT_GROUP_MIB,
+            replica_role: false,
+            row_security_off: false,
+            skip_delete: true,
+            truncate: false,
+        },
+    );
+    with_source_readers(
+        &connector,
+        Some(source_lease.snapshot_id().to_owned()),
+        &options,
+        source_lease.wait_for_source_loss(),
+        async |readers| destination.sync_rows(&readers, &copy_plan).await,
+    )
+    .await?;
+    source_lease.finish().await?;
+    for entry in &result.actions.post_data {
+        assert_ne!(entry.tag, b"unrelated");
+        if let Some(sql) = &entry.definition {
+            dst.client()
+                .batch_execute(std::str::from_utf8(sql)?)
+                .await?;
+        }
+    }
     let row = dst
         .client()
         .query_one(
             "SELECT
-        (SELECT count(*) FROM public.three), (SELECT count(*) FROM public.remainder),
+        (SELECT id FROM ONLY public.three), (SELECT id FROM ONLY public.remainder),
         (SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.events_pkey'::regclass)",
             &[],
         )
         .await?;
-    assert_eq!(row.get::<i64, _>(0), 1);
-    assert_eq!(row.get::<i64, _>(1), 1);
+    assert_eq!(row.get::<i32, _>(0), 3);
+    assert_eq!(row.get::<i32, _>(1), 12);
     assert!(row.get::<bool, _>(2));
-    source_lease.finish().await
+    Ok(())
 }

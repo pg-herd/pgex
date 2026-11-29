@@ -70,6 +70,7 @@ pub struct TimeoutInput {
 pub struct SelectionInput {
     pub tables: Option<Vec<QualifiedTable>>,
     pub shared: Option<PredicateInput>,
+    pub ignore_extension_config_dump_filter: Option<bool>,
     pub table_rules: Option<Vec<ColumnRuleInput>>,
     pub table_filters: Option<Vec<TableFilterInput>>,
 }

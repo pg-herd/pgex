@@ -89,6 +89,55 @@ async fn queued_source_ddl_fails_copy_before_destination_changes() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn later_blocked_source_reader_rolls_back_copies_after_committed_truncate() -> Result<()> {
+    let (source, target) =
+        tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
+    let src = source.connector().await?.connect().await?;
+    let dst = target.connector().await?.connect().await?;
+    let observer = target.connector().await?.connect().await?;
+    for (db, value) in [(&src, 1), (&dst, -1)] {
+        db.client()
+            .batch_execute(&format!(
+                "CREATE TABLE a(id int); CREATE TABLE b(id int);
+             INSERT INTO a VALUES({value}); INSERT INTO b VALUES({value})"
+            ))
+            .await?;
+    }
+    // Pause the destination truncate after the planner acquired both source locks.
+    dst.client()
+        .batch_execute("BEGIN; LOCK TABLE a IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let child = sync_command(&source, &source.connection_string, &target)
+        .args(["--tables", "public.a,public.b", "--target-truncate"])
+        .kill_on_drop(true)
+        .stderr(Stdio::piped())
+        .spawn()?;
+    waiting_relation_lock(observer.client(), "a", "AccessExclusiveLock").await?;
+    let ddl = source.connector().await?.connect().await?;
+    let queued = tokio::spawn(async move {
+        ddl.client()
+            .batch_execute("ALTER TABLE b ADD COLUMN extra int")
+            .await
+    });
+    waiting_relation_lock(src.client(), "b", "AccessExclusiveLock").await?;
+    dst.client().batch_execute("ROLLBACK").await?;
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await??;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains(r#"Acquire source COPY lock on "public"."b""#),
+        "{error}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), queued).await???;
+    let rows = dst
+        .client()
+        .query_one("SELECT ARRAY(TABLE a), ARRAY(TABLE b)", &[])
+        .await?;
+    assert!(rows.get::<Vec<i32>, _>(0).is_empty());
+    assert!(rows.get::<Vec<i32>, _>(1).is_empty());
+    Ok(())
+}
+
 async fn waiting_relation_lock(observer: &Client, relation: &str, mode: &str) -> Result<i32> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

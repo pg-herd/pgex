@@ -1,4 +1,4 @@
-use super::{SyncCatalog, plan_sync};
+use super::{RefreshMode, SyncCatalog, plan_sync};
 use crate::{
     catalog::planner_child::{CopyCatalog, CopyColumn, CopyTable},
     config::compiled::{ColumnRule, SourceFilterPolicy, TableFilter},
@@ -28,6 +28,7 @@ fn chooses_table_filter_then_first_matching_rule_then_shared_filter() {
                 condition: predicate("rule_b"),
             },
         ],
+        ignore_extension_config_dump_filter: false,
         table_filters: vec![
             TableFilter {
                 table: "public.explicit".parse().unwrap(),
@@ -53,7 +54,7 @@ fn chooses_table_filter_then_first_matching_rule_then_shared_filter() {
         condition: predicate("delete_override"),
     }];
     let catalog = selection(catalog);
-    let plan = plan_sync(&catalog, &filters, &deletes).unwrap();
+    let plan = plan_sync(&catalog, &filters, &deletes, RefreshMode::Delete).unwrap();
     let clauses: Vec<_> = plan
         .tables
         .iter()
@@ -87,6 +88,7 @@ fn chooses_all_rows_when_no_filter_matches() {
             has_column: "missing".into(),
             condition: predicate("unused"),
         }],
+        ignore_extension_config_dump_filter: false,
         table_filters: vec![TableFilter {
             table: "public.items".parse().unwrap(),
             has_column: Some("missing".into()),
@@ -95,7 +97,7 @@ fn chooses_all_rows_when_no_filter_matches() {
     };
 
     let catalog = selection(catalog);
-    let plan = plan_sync(&catalog, &filters, &[]).unwrap();
+    let plan = plan_sync(&catalog, &filters, &[], RefreshMode::Delete).unwrap();
     assert!(plan.tables[0].copy_filter.is_none());
     assert!(plan.tables[0].delete_filter.is_none());
 }
@@ -146,6 +148,7 @@ fn partition_filters_fall_back_to_the_parent_but_inherited_tables_do_not() {
     let filters = SourceFilterPolicy {
         shared: Some(predicate("general")),
         table_rules: Vec::new(),
+        ignore_extension_config_dump_filter: false,
         table_filters: [
             (orders.clone(), "parent filter"),
             (parent.clone(), "ordinary parent filter"),
@@ -164,7 +167,7 @@ fn partition_filters_fall_back_to_the_parent_but_inherited_tables_do_not() {
         tables: vec![january, february, inherited],
     });
     source.partition_parents.insert(orders);
-    let plan = plan_sync(&source, &filters, &[]).unwrap();
+    let plan = plan_sync(&source, &filters, &[], RefreshMode::Delete).unwrap();
     let conditions: Vec<_> = plan
         .tables
         .iter()

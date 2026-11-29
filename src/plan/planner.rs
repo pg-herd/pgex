@@ -14,6 +14,14 @@ use super::copy_selection::SyncCatalog;
 pub struct SyncPlan<'a> {
     pub tables: Vec<SyncTable<'a>>,
     pub hash_copies: Vec<HashCopy<'a>>,
+    pub skipped_extension_tables: Vec<&'a QualifiedTable>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RefreshMode {
+    Append,
+    Delete,
+    Truncate,
 }
 
 pub struct HashCopy<'a> {
@@ -27,12 +35,14 @@ pub struct SyncTable<'a> {
     pub include_descendants: bool,
     pub copy_filter: Option<&'a Predicate>,
     pub delete_filter: Option<&'a Predicate>,
+    pub dump_filter: Option<&'a str>,
 }
 
 pub fn plan_sync<'a>(
     selection: &'a SyncCatalog,
     filters: &'a SourceFilterPolicy,
     delete_filters: &'a [TableFilter],
+    refresh: RefreshMode,
 ) -> Result<SyncPlan<'a>> {
     let catalog = &selection.catalog;
     for filter in delete_filters {
@@ -63,10 +73,13 @@ pub fn plan_sync<'a>(
     )?;
     let mut tables = Vec::new();
     let mut hash_leaves = BTreeMap::<_, Vec<_>>::new();
+    let mut skipped_extension_tables = Vec::new();
     for layout in &catalog.tables {
         let table = plan_table(layout, selection, filters, &table_filters, &delete_filters);
         if let Some(root) = &layout.partition_root {
             hash_leaves.entry(&root.name).or_default().push(table);
+        } else if skips_extension(&table, refresh, &delete_filters) {
+            skipped_extension_tables.push(&layout.name);
         } else {
             tables.push(table);
         }
@@ -82,10 +95,30 @@ pub fn plan_sync<'a>(
             &table_filters,
             &delete_filters,
         );
+        if leaves.iter().any(|leaf| leaf.dump_filter.is_some())
+            && match refresh {
+                RefreshMode::Append => false,
+                RefreshMode::Delete => !delete_filters.contains_key(&root.layout.name),
+                RefreshMode::Truncate => true,
+            }
+        {
+            ensure!(
+                !matches!(refresh, RefreshMode::Truncate),
+                "Cannot truncate {} because some selected leaves have no COPY job.",
+                root.layout.name,
+            );
+            skipped_extension_tables.extend(
+                leaves
+                    .iter()
+                    .filter(|leaf| leaf.dump_filter.is_some())
+                    .map(|leaf| &leaf.layout.name),
+            );
+            continue;
+        }
         if root.whole_tree_selected
             && leaves
                 .iter()
-                .all(|leaf| leaf.copy_filter == root_plan.copy_filter)
+                .all(|leaf| leaf.dump_filter.is_none() && leaf.copy_filter == root_plan.copy_filter)
         {
             root_plan.include_descendants = true;
             tables.push(root_plan);
@@ -100,6 +133,7 @@ pub fn plan_sync<'a>(
     Ok(SyncPlan {
         tables,
         hash_copies,
+        skipped_extension_tables,
     })
 }
 
@@ -123,7 +157,25 @@ fn plan_table<'a>(
         include_descendants: false,
         copy_filter,
         delete_filter,
+        dump_filter: if filters.ignore_extension_config_dump_filter {
+            None
+        } else {
+            layout.dump_filter.as_deref()
+        },
     }
+}
+
+fn skips_extension(
+    table: &SyncTable<'_>,
+    refresh: RefreshMode,
+    delete_filters: &BTreeMap<&QualifiedTable, &TableFilter>,
+) -> bool {
+    table.dump_filter.is_some()
+        && match refresh {
+            RefreshMode::Append => false,
+            RefreshMode::Delete => !delete_filters.contains_key(&table.layout.name),
+            RefreshMode::Truncate => true,
+        }
 }
 
 fn filter_for_table<'a>(

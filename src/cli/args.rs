@@ -52,6 +52,10 @@ pub(crate) struct Cli {
     #[arg(long = "where", value_name = "PREDICATE", help_heading = "Selection")]
     where_clause: Option<String>,
 
+    /// Ignore the pg_dump row filter on extension configuration tables.
+    #[arg(long, value_name = "BOOL", hide_possible_values = true, help_heading = "Selection", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    ignore_extension_config_dump_filter: Option<bool>,
+
     /// Set a named parameter; repeat as needed.
     #[arg(long, value_name = "NAME=VALUE", help_heading = "Selection")]
     param: Vec<String>,
@@ -257,6 +261,8 @@ impl Cli {
                         selection: SelectionInput {
                             tables: self.tables,
                             shared,
+                            ignore_extension_config_dump_filter: self
+                                .ignore_extension_config_dump_filter,
                             ..SelectionInput::default()
                         },
                     },
