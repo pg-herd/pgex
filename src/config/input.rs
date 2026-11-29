@@ -90,6 +90,7 @@ pub struct ColumnRuleInput {
 
 pub struct TableFilterInput {
     pub table: QualifiedTable,
+    pub has_column: Option<String>,
     pub condition: PredicateInput,
 }
 

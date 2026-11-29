@@ -9,37 +9,58 @@ use crate::{
     table::QualifiedTable,
 };
 
-pub struct SourcePlan<'a> {
-    pub tables: Vec<SourceTable<'a>>,
+pub struct SyncPlan<'a> {
+    pub tables: Vec<SyncTable<'a>>,
 }
 
-pub struct SourceTable<'a> {
+pub struct SyncTable<'a> {
     pub layout: &'a TableLayout,
-    pub filter: Option<&'a Predicate>,
+    pub copy_filter: Option<&'a Predicate>,
+    pub delete_filter: Option<&'a Predicate>,
 }
 
-pub fn plan_source_tables<'a>(
+pub fn plan_sync<'a>(
     catalog: &'a Catalog,
     filters: &'a SourceFilterPolicy,
-) -> Result<SourcePlan<'a>> {
+    delete_filters: &'a [TableFilter],
+) -> Result<SyncPlan<'a>> {
     let table_filters = index_table_filters(
         catalog.tables.iter().map(|layout| &layout.name),
         &filters.table_filters,
-        "source.selection.table_filters",
+        "source row filters",
+    )?;
+    let delete_filters = index_table_filters(
+        catalog.tables.iter().map(|layout| &layout.name),
+        delete_filters,
+        "destination delete filters",
     )?;
     let tables = catalog
         .tables
         .iter()
         .map(|layout| {
-            let filter = table_filters
+            let copy_filter = table_filters
                 .get(&layout.name)
-                .copied()
+                .filter(|filter| {
+                    filter
+                        .has_column
+                        .as_deref()
+                        .is_none_or(|name| layout.has_column(name))
+                })
+                .map(|filter| &filter.condition)
                 .or_else(|| first_matching_rule_filter(layout, &filters.table_rules))
                 .or(filters.shared.as_ref());
-            SourceTable { layout, filter }
+            let delete_filter = delete_filters
+                .get(&layout.name)
+                .map(|filter| &filter.condition)
+                .or(copy_filter);
+            SyncTable {
+                layout,
+                copy_filter,
+                delete_filter,
+            }
         })
         .collect();
-    Ok(SourcePlan { tables })
+    Ok(SyncPlan { tables })
 }
 
 fn first_matching_rule_filter<'a>(
@@ -48,20 +69,15 @@ fn first_matching_rule_filter<'a>(
 ) -> Option<&'a Predicate> {
     rules
         .iter()
-        .find(|rule| {
-            layout
-                .columns
-                .iter()
-                .any(|column| column.name == rule.has_column)
-        })
+        .find(|rule| layout.has_column(&rule.has_column))
         .map(|rule| &rule.condition)
 }
 
-pub(crate) fn index_table_filters<'table, 'filter>(
+fn index_table_filters<'table, 'filter>(
     selected_tables: impl IntoIterator<Item = &'table QualifiedTable>,
     filters: &'filter [TableFilter],
     field: &str,
-) -> Result<BTreeMap<&'filter QualifiedTable, &'filter Predicate>> {
+) -> Result<BTreeMap<&'filter QualifiedTable, &'filter TableFilter>> {
     let selected: BTreeSet<_> = selected_tables.into_iter().collect();
     let mut by_table = BTreeMap::new();
     for filter in filters {
@@ -71,7 +87,7 @@ pub(crate) fn index_table_filters<'table, 'filter>(
             filter.table
         );
         ensure!(
-            by_table.insert(&filter.table, &filter.condition).is_none(),
+            by_table.insert(&filter.table, filter).is_none(),
             "Duplicate table {} in {field}",
             filter.table
         );

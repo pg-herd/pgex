@@ -5,7 +5,10 @@ use std::{
     path::PathBuf,
 };
 
-use serde::{Deserialize, Deserializer, de::Visitor};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, IgnoredAny, MapAccess, Visitor},
+};
 
 use crate::config::snapshot_mode::SnapshotMode;
 
@@ -14,6 +17,8 @@ use crate::config::snapshot_mode::SnapshotMode;
 pub(super) struct Document {
     pub source: Source,
     pub target: Target,
+    #[serde(default, deserialize_with = "when_present")]
+    pub copy_rules: Option<CopyRules>,
     pub params: BTreeMap<String, Text>,
 }
 
@@ -23,7 +28,9 @@ pub(super) struct Source {
     pub connection: Connection,
     pub session: SourceSession,
     pub snapshot: Snapshot,
-    pub selection: Selection,
+    // Earlier YAML files put copy rules under source.selection.
+    #[serde(default, deserialize_with = "when_present")]
+    pub selection: Option<CopyRules>,
 }
 
 #[derive(Default, Deserialize)]
@@ -60,27 +67,98 @@ pub(super) struct Timeouts {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Selection {
-    pub tables: Option<Vec<String>>,
+pub(super) struct CopyRules {
+    #[serde(default, deserialize_with = "when_present")]
+    pub tables: Option<Vec<TableEntry>>,
     #[serde(rename = "where")]
     pub shared: Option<Text>,
     pub table_rules: Option<Vec<ColumnRule>>,
-    pub table_filters: Option<BTreeMap<String, TableFilter>>,
+    pub table_filters: Option<BTreeMap<String, TableRules>>,
+}
+
+pub(super) struct TableEntry {
+    pub name: String,
+    pub rules: Option<TableRules>,
+}
+
+impl<'de> Deserialize<'de> for TableEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TableEntryVisitor;
+
+        impl<'de> Visitor<'de> for TableEntryVisitor {
+            type Value = TableEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a table name or a mapping from one table name to its settings")
+            }
+
+            fn visit_str<E: Error>(self, name: &str) -> Result<TableEntry, E> {
+                Ok(TableEntry {
+                    name: name.to_owned(),
+                    rules: None,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TableEntry, A::Error> {
+                let message = "each entry in tables must name exactly one table";
+                let (name, rules) = map.next_entry()?.ok_or_else(|| A::Error::custom(message))?;
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom(message));
+                }
+                Ok(TableEntry {
+                    name,
+                    rules: Some(rules),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(TableEntryVisitor)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ColumnRule {
-    pub has_column: String,
+    pub has_column: ColumnName,
     #[serde(rename = "where")]
     pub condition: Text,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct TableFilter {
-    #[serde(rename = "where")]
-    pub condition: Text,
+pub(super) struct TableRules {
+    #[serde(default, deserialize_with = "when_present")]
+    pub has_column: Option<ColumnName>,
+    #[serde(rename = "where", default, deserialize_with = "when_present")]
+    pub condition: Option<Text>,
+    pub target: Option<TableTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TableTarget {
+    pub delete_where: Text,
+}
+
+// An omitted field inherits its default. An explicit null must pass the field's type check.
+fn when_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+pub(super) struct ColumnName(pub String);
+
+impl<'de> Deserialize<'de> for ColumnName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Text(name) = Text::deserialize(deserializer)?;
+        if name.is_empty() || name.contains('\0') {
+            return Err(D::Error::custom(
+                "has_column requires a nonempty column name without NUL",
+            ));
+        }
+        Ok(Self(name))
+    }
 }
 
 #[derive(Default, Deserialize)]

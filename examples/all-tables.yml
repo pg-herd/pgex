@@ -1,0 +1,8 @@
+# Supply connection URLs with --source and --target.
+# Every discoverable source table is selected because tables is omitted.
+copy_rules:
+  # Filter orders when it has a status column. Other tables copy every row.
+  table_filters:
+    public.orders:
+      has_column: status
+      where: "status = 'paid'"

@@ -9,3 +9,4 @@ mod table_locking;
 mod target_transfer;
 mod target_workers;
 mod text_copy;
+mod yaml_examples;

@@ -295,8 +295,8 @@ pgex \
 ```
 
 By default, the same condition selects source rows and destination rows to delete.
-Rows outside that condition remain in the destination. A YAML
-`target.delete_filters` entry can give a table a different deletion condition.
+Rows outside that condition remain in the destination. Set `target.delete_where`
+on a table in `copy_rules` to give it a different destination deletion condition.
 
 Conditions can contain subqueries and PostgreSQL functions. SQL syntax and
 parameter values are checked before connecting. PostgreSQL checks referenced
@@ -337,91 +337,65 @@ Run a saved configuration with:
 pgex --config pgex.yml
 ```
 
-This example shows every supported configuration field. Most are optional; their
-normal defaults are shown for the snapshot, session, and transfer settings. The
-selection and deletion conditions illustrate a tenant-specific refresh. Remove
-optional credential and CA lines you do not need.
+List each source table once in `copy_rules.tables`. Its `where` selects source
+rows, and its optional `target.delete_where` selects destination rows to delete.
+A bare table name uses the shared rules.
 
 ```yaml
-source:
-  connection:
-    url: "postgresql://source.example.com/app"
-    user: sync_user
-    # password: "source-password"  # Or use PGEX_SOURCE_PASSWORD.
-    # ca_file: "/path/to/source-ca.pem"  # Omit for the system trust store.
-  session:
-    row_security_off: false
-  snapshot:
-    mode: shared
-    reader_connection_limit: 8
-    client_connection_check_interval_ms: 1000
-    exporter_timeouts:
-      transaction_ms: 0
-      idle_in_transaction_ms: 0
-    reader_timeouts:
-      transaction_ms: 0
-      idle_in_transaction_ms: 0
-  selection:
-    tables:
-      - public.orders
-      - public.order_items
-      - public.products
-    where: "TRUE"
-    table_rules:
-      - has_column: tenant_id
-        where: "tenant_id = ANY({{tenants:bigint[]}})"
-    table_filters:
-      public.orders:
-        where: >-
-          tenant_id = ANY({{tenants:bigint[]}})
-          AND created_at >= {{since:date}}
-
-target:
-  connection:
-    url: "postgresql://target.example.com/app"
-    user: sync_user
-    # password: "target-password"  # Or use PGEX_TARGET_PASSWORD.
-    # ca_file: "/path/to/target-ca.pem"  # Omit for the system trust store.
-  session:
-    row_security_off: false
-    replica_role: false
-  transfer:
-    workers: 8
-    commit_group_mib: 32
-    validate_layouts: true
-    no_locks: false
-    skip_delete: false
-    truncate: false
-  delete_filters:
-    public.orders: "tenant_id = ANY({{tenants:bigint[]}})"
-
+copy_rules:
+  tables:
+    - public.orders:
+        where: "status = 'paid' AND tenant_id = {{tenant:bigint}}"
+        target:
+          delete_where: "tenant_id = {{tenant:bigint}}"
+    - public.customers:
+        has_column: active
+        where: "active AND tenant_id = {{tenant:bigint}}"
+    - public.products
+    - public.inventory
+  table_rules:
+    - has_column: tenant_id
+      where: "tenant_id = {{tenant:bigint}}"
+  where: "updated_at >= {{since:date}}"
 params:
-  tenants: "42,43"
+  tenant: "42"
   since: "2026-01-01"
 ```
 
-In this example, `public.orders` copies rows for the selected tenants since the
-chosen date, but deletes all destination rows for those tenants. Other tables
-with `tenant_id` use the column rule. Tables without that column use `TRUE`,
-which selects every row.
+Here `products` has a `tenant_id` column. Pgex copies tenant 42's products,
+including older ones. The `inventory` table has no `tenant_id`, so pgex copies
+only inventory rows updated on or after January 1, 2026. The inline `where`
+for `customers` copies active customers of tenant 42 when the `active` column exists.
+
+Omit `tables` to select every discoverable source table. In that mode,
+`table_filters` can give individual tables source or destination conditions while the others
+are still selected. See the [all-tables example](examples/all-tables.yml).
+
+The [complete configuration](examples/pgex.yml) includes source and destination
+connections, session settings, snapshot timeouts, table and column filters,
+destination deletes, transfer settings, and parameters. In that example pgex deletes
+all destination orders for one tenant, then copies only that tenant's paid orders.
+Customers use the same condition for COPY and DELETE.
 
 Unknown YAML fields are rejected. File paths, including `ca_file`, are relative
 to the current working directory. Explicit table names use simple `schema.table`
 identifiers; an explicit table list must be nonempty and contain no duplicates.
 Omitting the list enables discovery, including catalog names requiring SQL quoting.
+If present, `copy_rules` must be a mapping and `tables` must be a nonempty list.
 
 #### Which settings win?
 
 Explicit CLI settings take precedence over the corresponding YAML fields; omitted
 CLI settings leave YAML values intact. Defaults apply only after both inputs are
-combined. `--tables` replaces the YAML table list. Credentials remain distinct
+combined. `--tables` replaces the YAML table list. Pgex keeps the YAML row and
+delete conditions for the selected tables and skips those for other tables. Credentials remain distinct
 fields: changing a URL does not discard a separately configured username or password.
 
 For example:
 
 ```sh
 pgex --config pgex.yml \
-  --param tenants=99 \
+  --param tenant=99 \
   --target-parallel-transfers 4 \
   --target-skip-delete=false
 ```
@@ -430,24 +404,29 @@ This changes the tenant value and worker count and explicitly disables append mo
 
 For each source table, pgex chooses exactly one condition, in this order:
 
-1. Its entry in `source.selection.table_filters`.
-2. The first matching `source.selection.table_rules` entry, in YAML order.
-3. The shared `source.selection.where` condition.
+1. The table's own `where`, written inline in `tables` or under `table_filters`.
+   If it includes `has_column`, the named source column must exist for this
+   condition to apply. Specifying both forms for the same table is an error.
+2. The first matching `copy_rules.table_rules` entry, in YAML order.
+3. The shared `copy_rules.where` condition.
 4. No condition, selecting all rows.
 
 Conditions are chosen, not combined. **CLI `--where` replaces only the shared
 condition:** table-specific filters and matching column rules still take priority.
-The column rule matches an exact, case-sensitive column name. Filters for tables
-outside the selected set are rejected.
+The column rule matches an exact, case-sensitive column name. Supply a nonempty YAML
+string for `has_column`. Without a CLI table override, filters for tables outside
+the selected set are rejected.
 
-A table's `target.delete_filters` entry takes priority for deletion. Without one,
-its effective source condition is used. `skip_delete` skips deletion, while
+An explicit `target.delete_where` applies only to the destination, independently
+of `has_column`. It can also be the table's only setting. When it is omitted,
+DELETE uses the effective source condition. `skip_delete` skips deletion, while
 `truncate` replaces it with whole-table truncation and takes priority over
 `skip_delete`.
 
 Every YAML condition is syntax-checked when the file is loaded, even if a CLI
 setting will replace it. Parameter values are checked for all conditions retained
 after merging, including rules that might not match a table in this run.
+YAML parameter values used only by tables omitted through `--tables` may stay in the file.
 
 ## Refresh behavior
 
@@ -551,8 +530,8 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 
 | CLI option | YAML setting | Default / purpose |
 | --- | --- | --- |
-| `--tables TABLE_LIST` | `source.selection.tables` | Discover source tables; explicit input is one comma-separated list with no spaces around commas. |
-| `--where PREDICATE` | `source.selection.where` | No shared condition; supply a SQL expression without `WHERE`. |
+| `--tables TABLE_LIST` | `copy_rules.tables` | Discover source tables; explicit input is one comma-separated list with no spaces around commas. |
+| `--where PREDICATE` | `copy_rules.where` | Defaults to all rows when no table-specific filter or column rule applies. Supply a SQL expression without `WHERE`. |
 | `--param NAME=VALUE` | `params.NAME` | No parameter values; repeat for different names. |
 
 ### Source sessions and snapshots
@@ -585,17 +564,24 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 
 | YAML setting | Default / purpose |
 | --- | --- |
-| `source.selection.table_rules` | Empty list. Rules are evaluated in YAML order. |
-| `source.selection.table_rules[].has_column` | Required for each rule; exact column name to match. |
-| `source.selection.table_rules[].where` | Required for each rule; condition for matching tables. |
-| `source.selection.table_filters` | Empty map keyed by `schema.table`. |
-| `source.selection.table_filters.<schema.table>.where` | Required for each entry; table-specific source condition. |
-| `target.delete_filters` | Empty map keyed by `schema.table`. |
-| `target.delete_filters.<schema.table>` | Required for each entry; destination deletion condition, written directly as a string. |
+| `copy_rules.tables[].<schema.table>.where` | Optional source row condition for this table. |
+| `copy_rules.tables[].<schema.table>.has_column` | Apply this table's `where` only when the source has this exact column name. |
+| `copy_rules.table_rules` | Empty list. Rules are evaluated in YAML order. |
+| `copy_rules.table_rules[].has_column` | Required for each rule; exact column name to match. |
+| `copy_rules.table_rules[].where` | Required for each rule; condition for matching tables. |
+| `copy_rules.table_filters` | Empty map keyed by `schema.table`. |
+| `copy_rules.table_filters.<schema.table>.where` | Optional source row condition for a named table during discovery. |
+| `copy_rules.table_filters.<schema.table>.has_column` | Optional column check, the same as for an inline table entry. |
+| `copy_rules.tables[].<schema.table>.target.delete_where` | Optional destination DELETE condition. |
+| `copy_rules.table_filters.<schema.table>.target.delete_where` | The same destination override for a named table during discovery. |
 
-The top-level YAML sections are `source`, `target`, and `params`. All fields and
+The top-level YAML sections are `source`, `target`, `copy_rules`, and `params`. All fields and
 sections are optional except that both connection URLs must be supplied through
 CLI or YAML, and rule/filter entries require their fields as listed above.
+
+Existing files using `source.selection` and `target.delete_filters` still work.
+To migrate, move the contents of `source.selection` into `copy_rules` and move
+each destination condition to `target.delete_where` on the corresponding table.
 
 ## Building and contributing
 

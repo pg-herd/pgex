@@ -1,0 +1,62 @@
+# Run with pgex --config examples/pgex.yml after setting the connection URLs.
+source:
+  connection:
+    url: "postgresql://source.example.com/app"
+    user: sync_user
+    # password: "example-only"  # Alternatively, set PGEX_SOURCE_PASSWORD.
+    # ca_file: "/path/to/source-ca.pem"
+  session:
+    row_security_off: false
+  snapshot:
+    mode: shared
+    reader_connection_limit: 8
+    client_connection_check_interval_ms: 1000
+    exporter_timeouts:
+      transaction_ms: 0
+      idle_in_transaction_ms: 0
+    reader_timeouts:
+      transaction_ms: 0
+      idle_in_transaction_ms: 0
+
+target:
+  connection:
+    url: "postgresql://target.example.com/app"
+    user: sync_user
+    # password: "example-only"  # Alternatively, set PGEX_TARGET_PASSWORD.
+    # ca_file: "/path/to/target-ca.pem"
+  session:
+    row_security_off: false
+    replica_role: false
+  transfer:
+    workers: 8
+    commit_group_mib: 32
+    validate_layouts: true
+    no_locks: false
+    skip_delete: false
+    truncate: false
+
+copy_rules:
+  # Omit tables to sync all discoverable source tables. See all-tables.yml
+  # for the table_filters setting that overrides a row condition in that mode.
+  tables:
+    - public.orders:
+        has_column: status
+        where: "status = 'paid' AND tenant_id = {{tenant:bigint}}"
+        target:
+          # Delete all orders for this tenant, then reload only their paid orders.
+          delete_where: "tenant_id = {{tenant:bigint}}"
+    - public.customers:
+        has_column: active
+        where: "active AND tenant_id = {{tenant:bigint}}"
+    - public.products
+    - public.inventory
+  # Products has tenant_id, so all of tenant 42's products qualify, regardless of age.
+  table_rules:
+    - has_column: tenant_id
+      where: "tenant_id = {{tenant:bigint}}"
+  # Inventory has no tenant_id. Use its update date instead.
+  where: "updated_at >= {{since:date}}"
+
+params:
+  tenant: "42"
+  since: "2026-01-01"

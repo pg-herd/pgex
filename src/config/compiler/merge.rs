@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 
@@ -8,6 +8,7 @@ use crate::{
         DEFAULT_CLIENT_CONNECTION_CHECK_INTERVAL_MS, DEFAULT_READER_CONNECTION_LIMIT,
         SnapshotTimeouts,
     },
+    table::QualifiedTable,
     targets::{DEFAULT_COMMIT_GROUP_MIB, DEFAULT_PARALLEL_TRANSFERS},
 };
 
@@ -18,7 +19,7 @@ use super::super::{
     },
     input::{
         ConnectionInput, PostgresSessionInput, PostgresTransferInput, SelectionInput,
-        SnapshotInput, SourceSessionInput, TimeoutInput,
+        SnapshotInput, SourceSessionInput, TableFilterInput, TimeoutInput,
     },
 };
 
@@ -66,6 +67,31 @@ pub(super) fn selection(cli: SelectionInput, file: SelectionInput) -> SelectionI
         shared: cli.shared.or(file.shared),
         table_rules: cli.table_rules.or(file.table_rules),
         table_filters: cli.table_filters.or(file.table_filters),
+    }
+}
+
+pub(super) fn restrict_yaml_table_filters(
+    tables: &[QualifiedTable],
+    source: &mut Option<Vec<TableFilterInput>>,
+    destination: &mut Option<Vec<TableFilterInput>>,
+    params: &mut Parameters<'_>,
+) {
+    let selected: BTreeSet<_> = tables.iter().collect();
+    for filters in [source, destination].into_iter().flatten() {
+        filters.retain(|filter| {
+            if selected.contains(&filter.table) {
+                return true;
+            }
+            // A saved config can supply values solely for tables omitted from this run.
+            for slot in &filter.condition.parsed.placeholders {
+                if let Some((&name, input)) = params.values.get_key_value(slot.name.as_str())
+                    && matches!(input.origin, ParameterOrigin::Yaml { .. })
+                {
+                    params.used.insert(name);
+                }
+            }
+            false
+        });
     }
 }
 

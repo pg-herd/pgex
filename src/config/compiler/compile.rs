@@ -17,7 +17,7 @@ use crate::table::QualifiedTable;
 
 pub fn compile_config(cli: CliInput, file: Option<FileConfig>) -> Result<CompiledConfig> {
     let cli = cli.settings;
-    let file = file.map(|file| file.settings).unwrap_or_default();
+    let mut file = file.map(|file| file.settings).unwrap_or_default();
 
     let source_connection = merge::connection(
         cli.source.connection,
@@ -30,6 +30,15 @@ pub fn compile_config(cli: CliInput, file: Option<FileConfig>) -> Result<Compile
         "target.connection",
     )?;
 
+    let mut parameters = merge::parameters(&cli.params, &file.params)?;
+    if let Some(tables) = &cli.source.selection.tables {
+        merge::restrict_yaml_table_filters(
+            tables,
+            &mut file.source.selection.table_filters,
+            &mut file.target.delete_filters,
+            &mut parameters,
+        );
+    }
     let mut selection = merge::selection(cli.source.selection, file.source.selection);
     let tables = compile_table_selection(selection.tables.take())?;
     let delete_filters = cli
@@ -37,12 +46,11 @@ pub fn compile_config(cli: CliInput, file: Option<FileConfig>) -> Result<Compile
         .delete_filters
         .or(file.target.delete_filters)
         .unwrap_or_default();
-    let mut parameters = merge::parameters(&cli.params, &file.params)?;
     let filters = compile_source_filters(selection, &tables, &mut parameters)?;
     let delete_filters = compile_table_filters(
         delete_filters,
         &tables,
-        "target.delete_filters",
+        "destination delete filters",
         &mut parameters,
     )?;
     reject_unused_parameters(&parameters)?;
@@ -69,13 +77,13 @@ fn compile_table_selection(tables: Option<Vec<QualifiedTable>>) -> Result<TableS
     };
     ensure!(
         !tables.is_empty(),
-        "source.selection.tables must contain at least one table"
+        "The table selection must contain at least one table"
     );
     let mut seen = BTreeSet::new();
     for table in &tables {
         ensure!(
             seen.insert(table),
-            "Duplicate table {} in source.selection.tables",
+            "Duplicate table {} in the table selection",
             table
         );
     }
@@ -103,8 +111,7 @@ fn compile_source_filters(
             })
         })
         .collect::<Result<_>>()?;
-    let table_filters =
-        compile_table_filters(filters, tables, "source.selection.table_filters", params)?;
+    let table_filters = compile_table_filters(filters, tables, "source row filters", params)?;
     Ok(SourceFilterPolicy {
         shared,
         table_rules,
@@ -129,12 +136,13 @@ fn compile_table_filters(
         if let TableSelection::Explicit(tables) = tables {
             ensure!(
                 tables.contains(&filter.table),
-                "Table {} in {field} is outside source.selection.tables",
+                "Table {} in {field} is outside the table selection",
                 filter.table
             );
         }
         compiled.push(TableFilter {
             table: filter.table,
+            has_column: filter.has_column,
             condition: compile_predicate(filter.condition, params)?,
         });
     }

@@ -1,21 +1,15 @@
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use serde_saphyr::{DefaultMessageFormatter, MessageFormatter};
 
+use super::{copy_rules::ParsedCopyRules, schema, secret_aliases};
 use crate::{
-    predicate::{
-        error_format::format_predicate_error,
-        parameters::validation::{ParameterInput, ParameterOrigin},
-        parser::parse_predicate,
+    config::input::{
+        ConfigInput, ConnectionInput, FileConfig, PostgresSessionInput, PostgresTargetInput,
+        PostgresTransferInput, SnapshotInput, SourceInput, SourceSessionInput, TimeoutInput,
     },
-    table::QualifiedTable,
-};
-
-use super::schema;
-use crate::config::input::{
-    ColumnRuleInput, ConfigInput, ConnectionInput, FileConfig, PostgresSessionInput,
-    PostgresTargetInput, PostgresTransferInput, PredicateInput, PredicateOrigin, SelectionInput,
-    SnapshotInput, SourceInput, SourceSessionInput, TableFilterInput, TimeoutInput,
+    predicate::parameters::validation::{ParameterInput, ParameterOrigin},
 };
 
 /// Reads a YAML config and parses every predicate before handing it to the compiler.
@@ -27,18 +21,44 @@ pub async fn load(path: &Path) -> Result<FileConfig> {
 }
 
 pub(super) fn parse(text: &str, path: &Path) -> Result<FileConfig> {
+    secret_aliases::validate(text)
+        .map_err(|error| anyhow!("Invalid YAML in {}\n{error}", path.display()))?;
     // Nearby YAML lines can contain connection credentials.
     let options = serde_saphyr::options! { with_snippet: false };
-    let document: schema::Document = serde_saphyr::from_str_with_options(text, options)
-        .map_err(|error| anyhow!("Invalid YAML in {}\n{error}", path.display()))?;
+    let document: schema::Document =
+        serde_saphyr::from_str_with_options(text, options).map_err(|error| {
+            let message = error.render_with_formatter(&ConfigErrorFormatter);
+            anyhow!("Invalid YAML in {}\n{message}", path.display())
+        })?;
     let settings = file_settings(document, path)
         .map_err(|error| anyhow!("Invalid settings in {}\n{error:#}", path.display()))?;
     Ok(FileConfig { settings })
 }
 
+struct ConfigErrorFormatter;
+
+impl MessageFormatter for ConfigErrorFormatter {
+    fn format_message<'a>(&self, error: &'a serde_saphyr::Error) -> Cow<'a, str> {
+        match error {
+            // An aliased connection URL can become a map key before we validate table names.
+            serde_saphyr::Error::DuplicateMappingKey { .. } => "duplicate mapping key".into(),
+            _ => DefaultMessageFormatter.format_message(error),
+        }
+    }
+}
+
 fn file_settings(document: schema::Document, path: &Path) -> Result<ConfigInput> {
     let source = document.source;
     let target = document.target;
+    let (rules, section) = match (document.copy_rules, source.selection) {
+        (Some(_), Some(_)) => anyhow::bail!(
+            "Define table selection in one section: copy_rules or legacy source.selection"
+        ),
+        (Some(rules), None) => (rules, "copy_rules"),
+        (None, Some(rules)) => (rules, "source.selection"),
+        (None, None) => (schema::CopyRules::default(), "copy_rules"),
+    };
+    let rules = ParsedCopyRules::parse(rules, section, target.delete_filters, path)?;
     let params = document
         .params
         .into_iter()
@@ -58,7 +78,7 @@ fn file_settings(document: schema::Document, path: &Path) -> Result<ConfigInput>
                 row_security_off: source.session.row_security_off,
             },
             snapshot: snapshot(source.snapshot)?,
-            selection: selection(source.selection, path)?,
+            selection: rules.selection,
         },
         target: PostgresTargetInput {
             connection: connection(target.connection, "target.connection.url")?,
@@ -74,18 +94,7 @@ fn file_settings(document: schema::Document, path: &Path) -> Result<ConfigInput>
                 skip_delete: target.transfer.skip_delete,
                 truncate: target.transfer.truncate,
             },
-            delete_filters: target
-                .delete_filters
-                .map(|filters| {
-                    filters
-                        .into_iter()
-                        .map(|(table, condition)| {
-                            let field = format!("target.delete_filters.{table}");
-                            table_filter(table, condition, path, field)
-                        })
-                        .collect::<Result<_>>()
-                })
-                .transpose()?,
+            delete_filters: rules.delete_filters,
         },
         params,
     })
@@ -137,82 +146,4 @@ fn milliseconds(value: Option<u32>, field: &str) -> Result<Option<u32>> {
         i32::MAX
     );
     Ok(value)
-}
-
-fn selection(input: schema::Selection, path: &Path) -> Result<SelectionInput> {
-    Ok(SelectionInput {
-        tables: input
-            .tables
-            .map(|tables| {
-                tables
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, table)| {
-                        table
-                            .parse::<QualifiedTable>()
-                            .with_context(|| format!("source.selection.tables[{index}]"))
-                    })
-                    .collect::<Result<_>>()
-            })
-            .transpose()?,
-        shared: input
-            .shared
-            .map(|condition| predicate(condition, path, "source.selection.where".to_owned()))
-            .transpose()?,
-        table_rules: input
-            .table_rules
-            .map(|rules| {
-                rules
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, rule)| {
-                        let field = format!("source.selection.table_rules[{index}].where");
-                        Ok(ColumnRuleInput {
-                            has_column: rule.has_column,
-                            condition: predicate(rule.condition, path, field)?,
-                        })
-                    })
-                    .collect::<Result<_>>()
-            })
-            .transpose()?,
-        table_filters: input
-            .table_filters
-            .map(|filters| {
-                filters
-                    .into_iter()
-                    .map(|(table, filter)| {
-                        let field = format!("source.selection.table_filters.{table}.where");
-                        table_filter(table, filter.condition, path, field)
-                    })
-                    .collect::<Result<_>>()
-            })
-            .transpose()?,
-    })
-}
-
-fn table_filter(
-    table: String,
-    condition: schema::Text,
-    path: &Path,
-    field: String,
-) -> Result<TableFilterInput> {
-    let table = table.parse().with_context(|| field.clone())?;
-    Ok(TableFilterInput {
-        table,
-        condition: predicate(condition, path, field)?,
-    })
-}
-
-fn predicate(text: schema::Text, path: &Path, field: String) -> Result<PredicateInput> {
-    let original = text.0;
-    let parsed = parse_predicate(&original)
-        .map_err(|error| anyhow!("{field}\n{}", format_predicate_error(&original, &error)))?;
-    Ok(PredicateInput {
-        original,
-        parsed,
-        origin: PredicateOrigin::Yaml {
-            file: path.to_owned(),
-            field,
-        },
-    })
 }

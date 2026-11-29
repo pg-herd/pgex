@@ -14,9 +14,8 @@ use tokio::io::{self, AsyncWriteExt};
 
 use crate::{
     catalog::{CatalogReader, validate_layouts},
-    config::compiled::TableFilter,
     connection::{Connector, Session},
-    plan::planner::{SourcePlan, index_table_filters},
+    plan::planner::SyncPlan,
     predicate::Predicate,
     snapshot::SnapshotReaders,
     table::{QualifiedTable, with_locked_tables},
@@ -37,7 +36,6 @@ pub struct PostgresTargetOptions {
     pub row_security_off: bool,
     pub skip_delete: bool,
     pub truncate: bool,
-    pub delete_filters: Vec<TableFilter>,
 }
 
 struct PostgresTable {
@@ -66,41 +64,28 @@ impl PostgresTarget {
         &self,
         session: &Session,
         tables: &[QualifiedTable],
-        source_plan: &SourcePlan<'_>,
+        plan: &SyncPlan<'_>,
     ) -> Result<()> {
         let target = self
             .catalog
             .read_tables_on(session, tables)
             .await
             .context("Read destination table layouts")?;
-        validate_layouts(
-            source_plan.tables.iter().map(|table| table.layout),
-            &target.tables,
-        )
+        validate_layouts(plan.tables.iter().map(|table| table.layout), &target.tables)
     }
 }
 
 impl Target for PostgresTarget {
-    async fn sync_rows(
-        &self,
-        readers: &SnapshotReaders<'_>,
-        source_plan: &SourcePlan<'_>,
-    ) -> Result<()> {
-        let tables: Vec<_> = source_plan
+    async fn sync_rows(&self, readers: &SnapshotReaders<'_>, plan: &SyncPlan<'_>) -> Result<()> {
+        let tables: Vec<_> = plan
             .tables
             .iter()
             .map(|table| table.layout.name.clone())
             .collect();
-        let delete_filters = index_table_filters(
-            &tables,
-            &self.options.delete_filters,
-            "target.delete_filters",
-        )?;
-        let uses_filters = !delete_filters.is_empty()
-            || source_plan
-                .tables
-                .iter()
-                .any(|table| table.filter.is_some());
+        let uses_filters = plan
+            .tables
+            .iter()
+            .any(|table| table.copy_filter.is_some() || table.delete_filter.is_some());
         let parallel_transfers = self.options.workers;
         let reader_limit = readers.connection_limit();
         let transfer_limit = parallel_transfers.min(reader_limit);
@@ -114,7 +99,7 @@ impl Target for PostgresTarget {
         }
 
         let transfer = async || {
-            let queue = Arc::new(WorkQueue::new(source_plan.tables.iter().map(|table| {
+            let queue = Arc::new(WorkQueue::new(plan.tables.iter().map(|table| {
                 PostgresTable {
                     name: table.layout.name.clone(),
                     columns: table
@@ -124,15 +109,11 @@ impl Target for PostgresTarget {
                         .filter(|column| !column.generated)
                         .map(|column| column.name.clone())
                         .collect(),
-                    copy_filter: table.filter.cloned(),
-                    delete_filter: delete_filters
-                        .get(&table.layout.name)
-                        .copied()
-                        .or(table.filter)
-                        .cloned(),
+                    copy_filter: table.copy_filter.cloned(),
+                    delete_filter: table.delete_filter.cloned(),
                 }
             })));
-            let worker_count = transfer_limit.get().min(source_plan.tables.len());
+            let worker_count = transfer_limit.get().min(plan.tables.len());
             let source_sessions = readers.sessions();
             worker::run_workers(
                 worker_count,
@@ -161,9 +142,7 @@ impl Target for PostgresTarget {
         if self.options.no_locks || self.options.truncate {
             if self.options.validate_layouts {
                 self.connector
-                    .with_connection(async |session| {
-                        self.validate_on(session, &tables, source_plan).await
-                    })
+                    .with_connection(async |session| self.validate_on(session, &tables, plan).await)
                     .await?;
             }
             return transfer().await;
@@ -171,7 +150,7 @@ impl Target for PostgresTarget {
 
         with_locked_tables(&self.connector, &tables, async |session| {
             if self.options.validate_layouts {
-                self.validate_on(session, &tables, source_plan).await?;
+                self.validate_on(session, &tables, plan).await?;
             }
             transfer().await
         })

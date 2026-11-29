@@ -1,4 +1,4 @@
-use super::plan_source_tables;
+use super::plan_sync;
 use crate::{
     catalog::{Catalog, ColumnLayout, PgType, TableLayout},
     config::compiled::{ColumnRule, SourceFilterPolicy, TableFilter},
@@ -27,19 +27,50 @@ fn chooses_table_filter_then_first_matching_rule_then_shared_filter() {
                 condition: predicate("rule_b"),
             },
         ],
-        table_filters: vec![TableFilter {
-            table: "public.explicit".parse().unwrap(),
-            condition: predicate("explicit"),
-        }],
+        table_filters: vec![
+            TableFilter {
+                table: "public.explicit".parse().unwrap(),
+                has_column: Some("a".into()),
+                condition: predicate("explicit"),
+            },
+            TableFilter {
+                table: "public.two_matches".parse().unwrap(),
+                has_column: Some("A".into()),
+                condition: predicate("unused"),
+            },
+            TableFilter {
+                table: "public.fallback".parse().unwrap(),
+                has_column: Some("missing".into()),
+                condition: predicate("unused"),
+            },
+        ],
     };
 
-    let source_plan = plan_source_tables(&catalog, &filters).unwrap();
-    let clauses: Vec<_> = source_plan
+    let deletes = [TableFilter {
+        table: "public.two_matches".parse().unwrap(),
+        has_column: None,
+        condition: predicate("delete_override"),
+    }];
+    let plan = plan_sync(&catalog, &filters, &deletes).unwrap();
+    let clauses: Vec<_> = plan
         .tables
         .iter()
-        .map(|table| table.filter.unwrap().sql.as_str())
+        .map(|table| {
+            (
+                table.copy_filter.unwrap().sql.as_str(),
+                table.delete_filter.unwrap().sql.as_str(),
+            )
+        })
         .collect();
-    assert_eq!(clauses, ["explicit", "rule_a", "rule_b", "shared"]);
+    assert_eq!(
+        clauses,
+        [
+            ("explicit", "explicit"),
+            ("rule_a", "delete_override"),
+            ("rule_b", "rule_b"),
+            ("shared", "shared"),
+        ]
+    );
 }
 
 #[test]
@@ -53,11 +84,16 @@ fn chooses_all_rows_when_no_filter_matches() {
             has_column: "missing".into(),
             condition: predicate("unused"),
         }],
-        table_filters: Vec::new(),
+        table_filters: vec![TableFilter {
+            table: "public.items".parse().unwrap(),
+            has_column: Some("missing".into()),
+            condition: predicate("unused"),
+        }],
     };
 
-    let source_plan = plan_source_tables(&catalog, &filters).unwrap();
-    assert!(source_plan.tables[0].filter.is_none());
+    let plan = plan_sync(&catalog, &filters, &[]).unwrap();
+    assert!(plan.tables[0].copy_filter.is_none());
+    assert!(plan.tables[0].delete_filter.is_none());
 }
 
 fn layout(name: &str, columns: &[&str]) -> TableLayout {

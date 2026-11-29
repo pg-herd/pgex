@@ -134,6 +134,7 @@ fn compiles_mixed_occurrence_types_using_raw_values_merged_by_name() {
     }]);
     file.target.delete_filters = Some(vec![TableFilterInput {
         table: "public.orders".parse().unwrap(),
+        has_column: None,
         condition: file_predicate(
             "external_id = {{id:text}}",
             "target.delete_filters.public.orders",
@@ -255,10 +256,12 @@ fn cli_table_list_replaces_the_file_list_and_filters_must_match_it() {
     input.source.selection.tables = Some(tables);
     input.target.delete_filters = Some(vec![TableFilterInput {
         table: "public.invoices".parse().unwrap(),
+        has_column: None,
         condition: file_predicate("TRUE", "target.delete_filters.public.invoices"),
     }]);
     assert!(
-        config_error(input).contains("in target.delete_filters is outside source.selection.tables")
+        config_error(input)
+            .contains("in destination delete filters is outside the table selection")
     );
 }
 
@@ -288,7 +291,7 @@ fn requires_both_connections_and_rejects_empty_or_duplicate_table_lists() {
     input.source.selection.tables = Some(vec![]);
     assert_eq!(
         config_error(input),
-        "source.selection.tables must contain at least one table"
+        "The table selection must contain at least one table"
     );
 
     let mut input = settings();

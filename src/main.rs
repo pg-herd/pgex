@@ -70,14 +70,17 @@ async fn main() -> Result<()> {
             row_security_off: config.target.session.row_security_off,
             skip_delete: config.target.transfer.skip_delete,
             truncate: config.target.transfer.truncate,
-            delete_filters: config.target.delete_filters,
         },
     );
     let read_mode = match config.source.snapshot.mode {
         SnapshotMode::Shared => SourceReadMode::SharedSnapshot,
         SnapshotMode::PerStatement => SourceReadMode::ReadCommitted,
     };
-    let job = SyncJob::new(target, config.source.selection.filters);
+    let job = SyncJob::new(
+        target,
+        config.source.selection.filters,
+        config.target.delete_filters,
+    );
     let runner = JobRunner::new(catalog, SnapshotLease::new(connector));
     runner
         .run(

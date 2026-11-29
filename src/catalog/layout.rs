@@ -19,6 +19,10 @@ pub struct TableLayout {
 }
 
 impl TableLayout {
+    pub(crate) fn has_column(&self, name: &str) -> bool {
+        self.columns.iter().any(|column| column.name == name)
+    }
+
     /// Compares ordered column metadata, including the label order of scalar enums.
     pub fn has_same_columns(&self, other: &Self) -> bool {
         self.columns == other.columns

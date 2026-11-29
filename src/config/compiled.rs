@@ -62,6 +62,7 @@ pub struct ColumnRule {
 
 pub struct TableFilter {
     pub table: QualifiedTable,
+    pub has_column: Option<String>,
     pub condition: Predicate,
 }
 

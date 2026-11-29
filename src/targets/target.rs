@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::{
     catalog::objects::constraints::ConstraintDefinition,
     plan::{
-        planner::SourcePlan,
+        planner::SyncPlan,
         schema::{IndexPlan, PreCopySchema},
     },
     snapshot::SnapshotReaders,
@@ -13,11 +13,12 @@ use crate::{
 
 pub trait Target {
     /// Copies the selected rows to the target using the supplied source readers.
+    /// The plan supplies the effective COPY and DELETE predicates for each table.
     /// All target workers must finish or be stopped before returning.
     fn sync_rows(
         &self,
         readers: &SnapshotReaders<'_>,
-        source_plan: &SourcePlan<'_>,
+        plan: &SyncPlan<'_>,
     ) -> impl Future<Output = Result<()>> + Send;
 }
 

@@ -240,7 +240,12 @@ async fn applies_a_delete_filter_separately_from_a_copy_predicate() -> Result<()
     let config = tempfile::NamedTempFile::new()?;
     std::fs::write(
         config.path(),
-        "source: {selection: {tables: [public.items]}}\ntarget: {delete_filters: {public.items: 'id <= {{delete_through:integer}}'}}",
+        "copy_rules:
+  tables:
+    - public.items:
+        target:
+          delete_where: 'id <= {{delete_through:integer}}'
+",
     )?;
 
     let output = sync_command(&source, &source.connection_string, &target)
