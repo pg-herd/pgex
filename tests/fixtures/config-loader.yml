@@ -1,0 +1,39 @@
+source:
+  connection:
+    url: "postgresql://source/app"
+    user: sync_user
+    ca_file: ca.pem
+  session:
+    row_security_off: false
+  snapshot:
+    mode: per-statement
+    reader_connection_limit: 3
+    exporter_timeouts:
+      transaction_ms: 0
+    reader_timeouts:
+      idle_in_transaction_ms: 250
+  selection:
+    tables: [public.orders]
+    where: >
+      account_id = {{id:bigint}}
+      AND active
+    table_rules:
+      - has_column: tenant_id
+        where: "tenant_id = {{id:bigint}}"
+    table_filters:
+      public.orders:
+        where: "external_id = {{id:text}}"
+target:
+  connection:
+    url: "postgres://target/app"
+  session:
+    replica_role: true
+  transfer:
+    workers: 4
+    validate_layouts: false
+    no_locks: true
+    truncate: true
+  delete_filters:
+    public.orders: "billing_id = {{id:bigint}}"
+params:
+  id: "42"
