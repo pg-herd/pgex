@@ -9,5 +9,6 @@ pub struct Planned {
     pub copy_tables: Vec<SourceCopyTable>,
     pub(super) matched_relations: Vec<SourceRelation>,
     pub timing: PlannerTiming,
+    /// Source backend holding the exported snapshot and table locks.
     pub backend_pid: i32,
 }

@@ -13,9 +13,10 @@ typedef struct {
 typedef struct {
     bool standby, full, select_dependencies, tables_only;
     uint32_t lock_wait_timeout_ms;
+    uint32_t transaction_timeout_ms;
+    uint32_t idle_in_transaction_timeout_ms;
     const PgexSelectedTable *selected;
     size_t selected_count;
-    const char *snapshot;
 } PgexSettings;
 
 #define main pgex_unused_dump_main
@@ -165,7 +166,24 @@ void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connect
     fout->remoteVersionStr = pg_strdup(PQparameterStatus(connection, "server_version"));
     archive.archiveRemoteVersion = fout->remoteVersionStr;
     fout->isStandby = settings->standby;
-    setup_connection(fout, NULL, settings->snapshot, NULL);
+    setup_connection(fout, NULL, NULL, NULL);
+    /* pg_dump clears these settings before starting the transaction. */
+    if (settings->transaction_timeout_ms) {
+        if (fout->remoteVersion < 170000)
+            pg_fatal("nonzero transaction timeout requires PostgreSQL 17+");
+        char *query = psprintf("SET LOCAL transaction_timeout = %u",
+                               settings->transaction_timeout_ms);
+        ExecuteSqlStatement(fout, query);
+        pg_free(query);
+    }
+    if (settings->idle_in_transaction_timeout_ms) {
+        if (fout->remoteVersion < 90600)
+            pg_fatal("nonzero idle transaction timeout requires PostgreSQL 9.6+");
+        char *query = psprintf("SET LOCAL idle_in_transaction_session_timeout = %u",
+                               settings->idle_in_transaction_timeout_ms);
+        ExecuteSqlStatement(fout, query);
+        pg_free(query);
+    }
     /* setup_connection resets lock_timeout. Apply the limit for this transaction. */
     if (settings->lock_wait_timeout_ms) {
         char *query = psprintf("SET LOCAL lock_timeout = %u", settings->lock_wait_timeout_ms);

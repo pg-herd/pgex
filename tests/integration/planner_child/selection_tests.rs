@@ -50,62 +50,45 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         let locks=sql.query_one("SELECT
             EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND relation='chosen'::regclass AND mode='AccessShareLock' AND granted),
             EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND relation='omitted'::regclass)", &[&result.backend_pid]).await?;
-        assert!(!locks.get::<bool, _>(0));
-        assert!(!locks.get::<bool, _>(1));
+        assert!(locks.get::<bool, _>(0));
+        assert_eq!(locks.get::<bool, _>(1), full);
         let log = db.stderr().await?;
         let trace = log
             .strip_prefix(&before)
             .expect("appended PostgreSQL server trace");
-        let exporter_pid = format!("[{}]", result.backend_pid);
-        let exporter_trace: Vec<_> = trace
-            .lines()
-            .filter(|line| line.contains(&exporter_pid))
-            .collect();
-        let exporter_setup: Vec<_> = exporter_trace
-            .iter()
-            .filter_map(|line| line.split_once("statement: ").map(|(_, sql)| sql))
-            .collect();
-        assert_eq!(
-            exporter_setup,
-            [
-                "SELECT pg_catalog.set_config('search_path', '', false)",
-                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            ]
-        );
-        let timeout_query = exporter_trace
-            .iter()
-            .position(|line| {
-                line.contains(
-                    "SELECT CASE WHEN $1 <> 0 OR pg_catalog.current_setting('transaction_timeout'",
-                )
-            })
-            .unwrap_or_else(|| panic!("exporter timeout setup missing: {exporter_trace:#?}"));
-        assert!(
-            exporter_trace[timeout_query + 1].contains(&format!(
-                "Parameters: $1 = '{}', $2 = '{}'",
-                exporter_timeouts.transaction_ms, exporter_timeouts.idle_in_transaction_ms,
-            )),
-            "{exporter_trace:#?}"
-        );
-        assert!(
-            exporter_trace[timeout_query + 2]
-                .contains("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
-            "{exporter_trace:#?}"
-        );
+        let child_pid = format!("[{}]", result.backend_pid);
         let inventory = "SELECT c.tableoid, c.oid, c.relname, c.relnamespace";
         let setup_statements: Vec<_> = trace[..trace.find(inventory).unwrap()]
             .lines()
+            .filter(|line| line.contains(&child_pid))
             .filter_map(|line| line.split_once("statement: ").map(|(_, sql)| sql))
             .collect();
         assert!(
-            setup_statements.windows(3).any(|statements| statements
+            setup_statements.windows(2).any(|statements| statements
                 == [
                     "BEGIN",
-                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-                    &format!("SET TRANSACTION SNAPSHOT '{}'", source_lease.snapshot_id()),
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
                 ]),
             "pg_dump transaction setup did not precede discovery: {setup_statements:?}"
         );
+        for statement in [
+            format!(
+                "SET LOCAL transaction_timeout = {}",
+                exporter_timeouts.transaction_ms
+            ),
+            format!(
+                "SET LOCAL idle_in_transaction_session_timeout = {}",
+                exporter_timeouts.idle_in_transaction_ms
+            ),
+        ] {
+            assert_eq!(
+                setup_statements
+                    .iter()
+                    .any(|sql| sql.starts_with(&statement)),
+                full
+            );
+        }
+        assert!(!trace.contains("SET TRANSACTION SNAPSHOT"));
         assert_eq!(
             trace.matches(inventory).count(),
             1,
@@ -121,7 +104,11 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
             .find(|line| line.contains(lock))
             .expect("stock getTables lock");
         assert_eq!(trace.matches("statement: LOCK TABLE ").count(), 1);
-        assert!(!lock_line.contains(&exporter_pid));
+        assert!(lock_line.contains(&child_pid));
+        let export = "SELECT pg_catalog.pg_export_snapshot()";
+        let export_line = trace.lines().find(|line| line.contains(export)).unwrap();
+        assert!(export_line.contains(&child_pid));
+        assert!(trace.find(lock).unwrap() < trace.find(export).unwrap());
         assert!(trace.find(inventory).unwrap() < trace.find(lock).unwrap());
         assert!(!trace.contains("SELECT c.oid FROM generate_subscripts"));
         if full {

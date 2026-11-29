@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 pub struct PlannerTiming {
-    pub stages: [(&'static str, Duration); 9],
+    pub stages: [(&'static str, Duration); 7],
     pub through_plan: Duration,
 }
 

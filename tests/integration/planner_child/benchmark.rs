@@ -70,7 +70,10 @@ async fn measure_planner_stages() -> Result<()> {
                         AND c.relnamespace='bench'::regnamespace AND c.relkind IN ('r','p') ORDER BY c.relname",
                         &[&result.backend_pid]).await?;
                 let locked: Vec<String> = locks.iter().map(|row| row.get(0)).collect();
-                assert!(locked.is_empty(), "parent locked {locked:?}");
+                assert!(locked.iter().any(|name| name == "item_000"), "{locked:?}");
+                if partial && !full {
+                    assert_eq!(locked, ["item_000"]);
+                }
                 if expected.is_none() {
                     let mut stock = archive::stock(&db, source_lease.snapshot_id(), full, &names)?;
                     if partial && full {

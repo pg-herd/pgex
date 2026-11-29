@@ -9,7 +9,7 @@ pub use table_layout::{
 
 use std::{
     collections::HashSet,
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CString, c_char, c_void},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
@@ -31,9 +31,15 @@ struct Settings {
     select_dependencies: bool,
     tables_only: bool,
     lock_wait_timeout_ms: u32,
+    transaction_timeout_ms: u32,
+    idle_in_transaction_timeout_ms: u32,
     selected: *const SelectedTable,
     selected_count: usize,
-    snapshot: *const c_char,
+}
+
+pub struct TransactionTimeouts {
+    pub transaction_ms: u32,
+    pub idle_in_transaction_ms: u32,
 }
 
 #[repr(C)]
@@ -63,7 +69,7 @@ pub unsafe fn discover_and_plan_schema(
     profile: Profile,
     selected: &[(CString, CString)],
     connection: std::ptr::NonNull<pq_sys::PGconn>,
-    snapshot: &CStr,
+    timeouts: TransactionTimeouts,
     lock_wait_timeout_ms: u32,
 ) -> NativePlan {
     unsafe extern "C" {
@@ -114,9 +120,10 @@ pub unsafe fn discover_and_plan_schema(
         select_dependencies: matches!(profile, Profile::Clone | Profile::CloneSchemaOnly),
         tables_only: profile == Profile::TablesOnly,
         lock_wait_timeout_ms,
+        transaction_timeout_ms: timeouts.transaction_ms,
+        idle_in_transaction_timeout_ms: timeouts.idle_in_transaction_ms,
         selected: selected.as_ptr(),
         selected_count: selected.len(),
-        snapshot: snapshot.as_ptr(),
     };
     let mut archive = selection::Archive::default();
     let (mut discovery_start, mut sort_start, mut actions_start) = (0, 0, 0);

@@ -7,7 +7,6 @@ use super::{
         FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, SelectedTable, Startup, read_frame,
         write_message,
     },
-    setup,
     timing::{PlannerTiming, monotonic_ns},
 };
 use crate::{connection::Connector, snapshot::SnapshotTimeouts, table::QualifiedTable};
@@ -33,9 +32,8 @@ pub struct PlannerChild {
 }
 
 impl PlannerChild {
-    /// Export a source snapshot in the parent, then start the planner child.
-    ///
-    /// The child imports that snapshot in its own read-only transaction.
+    /// Start the planner child, which discovers the schema and exports a snapshot
+    /// in its own read-only transaction.
     /// pg_dump takes `ACCESS SHARE` locks during discovery, which can include
     /// tables outside a selective clone's final plan.
     ///
@@ -51,10 +49,6 @@ impl PlannerChild {
         exporter_timeouts: SnapshotTimeouts,
     ) -> Result<(CloneSourceLease, Planned)> {
         let started = monotonic_ns();
-        let exporter = connector.connect().await?;
-        let connected = monotonic_ns();
-        let state = setup::setup(&exporter, exporter_timeouts).await?;
-        let configured = monotonic_ns();
         let (reply_reader, reply_writer) = pipe()?;
         let mut process = spawn(command, reply_writer.as_fd())?;
         drop(reply_writer);
@@ -64,7 +58,6 @@ impl PlannerChild {
             process,
         };
         let startup = Startup {
-            standby: state.standby,
             profile: profile as i32,
             selected: tables
                 .iter()
@@ -74,20 +67,16 @@ impl PlannerChild {
                 })
                 .collect(),
             conninfo: connector.resolved_conninfo().to_str()?.to_owned(),
-            snapshot: state.snapshot.clone(),
+            transaction_timeout_ms: exporter_timeouts.transaction_ms,
+            idle_in_transaction_timeout_ms: exporter_timeouts.idle_in_transaction_ms,
         };
         write_message(&mut planner_child.requests, &startup).await?;
         let diagnostics = tokio::spawn(read_diagnostics(
             planner_child.process.stderr.take().expect("piped stderr"),
         ));
-        let reply = tokio::select! {
-            error = exporter.client().wait_for_disconnect() => {
-                Err(error.context("Source coordinator session disconnected during discovery"))
-            }
-            reply = read_frame(&mut planner_child.replies) => {
-                reply.and_then(|reply| reply.context("Incomplete planner frame header"))
-            }
-        };
+        let reply = read_frame(&mut planner_child.replies)
+            .await
+            .and_then(|reply| reply.context("Incomplete planner frame header"));
         let finished_plan: FinishedPlan = match reply {
             Ok(plan) => plan,
             Err(error) => {
@@ -107,7 +96,7 @@ impl PlannerChild {
         }
         ensure!(
             [
-                configured,
+                started,
                 finished_plan.startup_received,
                 finished_plan.connected,
                 finished_plan.discovery_start,
@@ -119,6 +108,10 @@ impl PlannerChild {
             .is_sorted(),
             "Invalid planner reply milestones"
         );
+        ensure!(
+            !finished_plan.snapshot_id.is_empty() && finished_plan.backend_pid > 0,
+            "Missing planner snapshot or backend PID"
+        );
         let mut process = planner_child.process;
         // Reap the child even when the lease is dropped and closes its request pipe.
         let child_exit =
@@ -126,8 +119,7 @@ impl PlannerChild {
         let source_lease = CloneSourceLease {
             requests: planner_child.requests,
             child_exit,
-            exporter,
-            snapshot_id: state.snapshot,
+            snapshot_id: finished_plan.snapshot_id,
         };
         let plan = Planned {
             actions: finished_plan.actions,
@@ -136,18 +128,16 @@ impl PlannerChild {
             matched_relations: finished_plan.matched_relations,
             timing: PlannerTiming {
                 stages: [
-                    ("parent_connect", connected - started),
-                    ("parent_setup_export", configured - connected),
                     (
                         "child_launch_startup",
-                        finished_plan.startup_received - configured,
+                        finished_plan.startup_received - started,
                     ),
                     (
                         "child_connect",
                         finished_plan.connected - finished_plan.startup_received,
                     ),
                     (
-                        "child_setup_import",
+                        "child_setup",
                         finished_plan.discovery_start - finished_plan.connected,
                     ),
                     (
@@ -159,7 +149,7 @@ impl PlannerChild {
                         finished_plan.actions_start - finished_plan.sort_start,
                     ),
                     (
-                        "build_actions",
+                        "build_actions_and_export_snapshot",
                         finished_plan.actions_ready - finished_plan.actions_start,
                     ),
                     ("return_decode", decoded_at - finished_plan.actions_ready),
@@ -167,7 +157,7 @@ impl PlannerChild {
                 .map(|(stage, ns)| (stage, Duration::from_nanos(ns))),
                 through_plan: Duration::from_nanos(decoded_at - started),
             },
-            backend_pid: state.backend_pid,
+            backend_pid: finished_plan.backend_pid,
         };
         Ok((source_lease, plan))
     }

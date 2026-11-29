@@ -8,8 +8,6 @@ pub(super) const PLANNER_REPLY_FD: i32 = 3;
 
 #[derive(Message)]
 pub(super) struct Startup {
-    #[prost(bool, tag = "4")]
-    pub(super) standby: bool,
     #[prost(enumeration = "Profile", tag = "5")]
     pub(super) profile: i32,
     #[prost(message, repeated, tag = "7")]
@@ -17,8 +15,10 @@ pub(super) struct Startup {
     // Resolved credentials travel only through the private startup pipe.
     #[prost(string, tag = "2")]
     pub(super) conninfo: String,
-    #[prost(string, tag = "3")]
-    pub(super) snapshot: String,
+    #[prost(uint32, tag = "8")]
+    pub(super) transaction_timeout_ms: u32,
+    #[prost(uint32, tag = "9")]
+    pub(super) idle_in_transaction_timeout_ms: u32,
 }
 
 #[derive(Message)]
@@ -51,6 +51,10 @@ pub(super) struct FinishedPlan {
     pub(super) copy_tables: Vec<SourceCopyTable>,
     #[prost(message, repeated, tag = "10")]
     pub(super) matched_relations: Vec<SourceRelation>,
+    #[prost(string, tag = "11")]
+    pub(super) snapshot_id: String,
+    #[prost(int32, tag = "12")]
+    pub(super) backend_pid: i32,
 }
 
 #[derive(Message)]

@@ -3,7 +3,45 @@ use anyhow::Result;
 use pgex::{
     catalog::planner_child::{PlannerChild, Profile},
     connection::Row,
+    snapshot::SnapshotTimeouts,
 };
+
+#[tokio::test]
+async fn child_transaction_timeout_cancels_blocked_discovery() -> Result<()> {
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = db.connector().await?;
+    let blocker = connector.connect().await?;
+    blocker
+        .client()
+        .batch_execute("CREATE TABLE public.block_child(i int)")
+        .await?;
+    blocker
+        .client()
+        .batch_execute("BEGIN; LOCK TABLE public.block_child IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        PlannerChild::start(
+            planner_command(None)?,
+            &connector,
+            Profile::Clone,
+            &[],
+            SnapshotTimeouts {
+                transaction_ms: 1_000,
+                ..Default::default()
+            },
+        ),
+    )
+    .await?;
+    let Err(error) = result else {
+        panic!("blocked discovery returned a plan");
+    };
+    assert!(
+        format!("{error:#}").contains("transaction timeout"),
+        "{error:#}"
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn cancelled_catalog_lock_returns_no_partial_plan() -> Result<()> {
@@ -103,7 +141,7 @@ async fn closing_the_request_pipe_releases_planner_locks() -> Result<()> {
         )
         .await?;
     let pid = lock_holder.get::<i32, _>(0);
-    assert_ne!(pid, result.backend_pid);
+    assert_eq!(pid, result.backend_pid);
     drop(source_lease);
     wait_for_disconnect(&observer, pid).await?;
     let status = launcher.with_extension("status");
@@ -218,7 +256,7 @@ async fn ddl_queued_behind_schema_child_waits_for_explicit_release() -> Result<(
     assert!(blocked_by_child);
     gate.client().batch_execute("ROLLBACK").await?;
     let (source_lease, plan) = tokio::time::timeout(Duration::from_secs(10), planner).await???;
-    assert_ne!(plan.backend_pid, child_pid);
+    assert_eq!(plan.backend_pid, child_pid);
     assert!(!alteration.is_finished());
     let reader = connector.connect().await?;
     reader.client().batch_execute("BEGIN READ ONLY").await?;

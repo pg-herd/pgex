@@ -178,7 +178,7 @@ async fn ordered_plan_and_copy_reader_share_exported_snapshot() -> Result<()> {
              AND relation = 'public.source_probe'::regclass AND mode = 'AccessShareLock' AND granted)",
             &[&result.backend_pid],
         ).await?;
-        assert!(!locked.get::<bool, _>(0));
+        assert!(locked.get::<bool, _>(0));
         sql.batch_execute("INSERT INTO public.source_probe VALUES (2)")
             .await?;
         let worker = connector.connect().await?;
@@ -223,12 +223,20 @@ async fn ordered_plan_and_copy_reader_share_exported_snapshot() -> Result<()> {
             "BEGIN; LOCK TABLE public.source_probe IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK",
         )
         .await?;
+        sql.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let error = sql
+            .batch_execute(&format!("SET TRANSACTION SNAPSHOT {snapshot_id}"))
+            .await
+            .unwrap_err();
+        assert_eq!(crate::postgres::sql_state(&error).as_deref(), Some("42704"));
+        sql.batch_execute("ROLLBACK").await?;
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn direct_child_discovers_on_parent_snapshot() -> Result<()> {
+async fn child_exports_the_snapshot_used_during_discovery() -> Result<()> {
     use std::time::Duration;
 
     let db = PostgresTestDatabase::start_pg18().await?;
@@ -253,7 +261,7 @@ async fn direct_child_discovers_on_parent_snapshot() -> Result<()> {
         )
         .await
     });
-    // The child has imported the snapshot and reached the stock getTables lock.
+    // The child has taken its snapshot and reached the stock getTables lock.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let waiting = observer.client().query_one(
@@ -266,11 +274,13 @@ async fn direct_child_discovers_on_parent_snapshot() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await??;
-    // Function discovery runs in C after the child connects. An independent
-    // snapshot would include this new function even with the same table inventory.
+    // This function commits before export but after discovery took its snapshot.
+    // A freshly taken snapshot would include it.
     observer
         .client()
-        .batch_execute("CREATE FUNCTION public.after_export() RETURNS int LANGUAGE sql RETURN 42")
+        .batch_execute(
+            "CREATE FUNCTION public.after_discovery_started() RETURNS int LANGUAGE sql RETURN 42",
+        )
         .await?;
     blocker.client().batch_execute("ROLLBACK").await?;
     let (source_lease, plan) = tokio::time::timeout(Duration::from_secs(10), task).await???;
@@ -279,7 +289,7 @@ async fn direct_child_discovers_on_parent_snapshot() -> Result<()> {
             .actions
             .pre_data
             .iter()
-            .any(|e| e.tag.starts_with(b"after_export"))
+            .any(|e| e.tag.starts_with(b"after_discovery_started"))
     );
     assert_eq!(
         plan.actions,

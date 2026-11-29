@@ -2,7 +2,7 @@ use crate::connection::Row;
 use crate::connection::Session;
 use anyhow::{Context, Result};
 
-pub(super) async fn export_snapshot(session: &Session) -> Result<String> {
+pub(crate) async fn export_snapshot(session: &Session) -> Result<String> {
     let row = session
         .client()
         .query_one("SELECT pg_catalog.pg_export_snapshot()", &[])

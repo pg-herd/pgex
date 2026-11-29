@@ -1,4 +1,4 @@
-//! Parent-owned source session and a one-shot PostgreSQL planner.
+//! A one-shot PostgreSQL planner that owns the source snapshot and table locks.
 
 mod child;
 mod hash_partitions;
@@ -7,7 +7,6 @@ mod plan;
 mod plan_validation;
 mod process;
 mod protocol;
-mod setup;
 mod timing;
 
 pub use child::run;

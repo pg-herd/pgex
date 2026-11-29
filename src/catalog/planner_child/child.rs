@@ -1,7 +1,10 @@
-use crate::connection::Connector;
+use crate::{
+    connection::{Connector, Row},
+    snapshot::export_snapshot,
+};
 
 use anyhow::{Context, Result, ensure};
-use pg_dump_planner::Profile;
+use pg_dump_planner::{Profile, TransactionTimeouts};
 use std::{
     collections::HashSet,
     ffi::CString,
@@ -41,11 +44,11 @@ pub async fn run() -> Result<()> {
     let mut replies = Sender::from_owned_fd(unsafe { OwnedFd::from_raw_fd(PLANNER_REPLY_FD) })?;
     let mut requests = Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
     let Startup {
-        standby,
         profile,
         selected,
         conninfo,
-        snapshot,
+        transaction_timeout_ms,
+        idle_in_transaction_timeout_ms,
     } = read_frame(&mut requests)
         .await?
         .context("Missing planner startup frame")?;
@@ -54,7 +57,11 @@ pub async fn run() -> Result<()> {
     let connector = Connector::new(&conninfo, None, None).await?;
     let source = connector.connect().await?;
     let connected = monotonic_ns();
-    let snapshot = CString::new(snapshot).context("Invalid source snapshot ID")?;
+    let standby: bool = source
+        .client()
+        .query_one("SELECT pg_catalog.pg_is_in_recovery()", &[])
+        .await?
+        .try_get(0)?;
     let selected = selected
         .into_iter()
         .map(|table| Ok((CString::new(table.schema)?, CString::new(table.name)?)))
@@ -63,6 +70,11 @@ pub async fn run() -> Result<()> {
     let mut guard = source.client().connection().await?;
     let connection = guard.get().await?.as_raw();
     let server_version = unsafe { pq_sys::PQserverVersion(connection.as_ptr()) };
+    ensure!(
+        server_version >= 90200,
+        "Unsupported source server version {server_version}"
+    );
+    let backend_pid = unsafe { pq_sys::PQbackendPID(connection.as_ptr()) };
     let transaction = unsafe { pq_sys::PQtransactionStatus(connection.as_ptr()) };
     ensure!(
         transaction == pq_sys::PGTransactionStatusType::PQTRANS_IDLE,
@@ -72,19 +84,32 @@ pub async fn run() -> Result<()> {
     // access to the live, idle connection until the call returns.
     let mut plan = unsafe {
         pg_dump_planner::discover_and_plan_schema(
-            standby, profile, &selected, connection, &snapshot, 0,
+            standby,
+            profile,
+            &selected,
+            connection,
+            TransactionTimeouts {
+                transaction_ms: transaction_timeout_ms,
+                idle_in_transaction_ms: idle_in_transaction_timeout_ms,
+            },
+            0,
         )
     };
 
     drop(guard);
-    if server_version >= 110000
-        && let Err(error) = prepare_hash_partition_copies(&source, &mut plan).await
-    {
+    let snapshot_id = async {
+        if server_version >= 110000 {
+            prepare_hash_partition_copies(&source, &mut plan).await?;
+        }
+        export_snapshot(&source).await
+    }
+    .await;
+    let snapshot_id = snapshot_id.unwrap_or_else(|error| {
         // Report the error before the kernel closes the reply pipe. The
         // parent reaps the planner as soon as it sees an incomplete reply.
         eprintln!("{error:#}");
         std::process::exit(1);
-    }
+    });
     let selected_names: HashSet<_> = selected
         .iter()
         .map(|(schema, name)| (schema.as_bytes(), name.as_bytes()))
@@ -103,6 +128,8 @@ pub async fn run() -> Result<()> {
         table_layouts: plan.table_layouts,
         copy_tables: plan.copy_tables,
         matched_relations,
+        snapshot_id,
+        backend_pid,
         startup_received,
         connected,
         discovery_start: plan.discovery_start,
