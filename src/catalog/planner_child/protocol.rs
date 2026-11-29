@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use pg_dump_planner::{Profile, SchemaPlan, SourceTableLayout};
+use pg_dump_planner::{Profile, SchemaPlan, SourceCopyTable, SourceRelation, SourceTableLayout};
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -12,13 +12,21 @@ pub(super) struct Startup {
     pub(super) standby: bool,
     #[prost(enumeration = "Profile", tag = "5")]
     pub(super) profile: i32,
-    #[prost(uint32, repeated, tag = "6")]
-    pub(super) selected: Vec<u32>,
+    #[prost(message, repeated, tag = "7")]
+    pub(super) selected: Vec<SelectedTable>,
     // Resolved credentials travel only through the private startup pipe.
     #[prost(string, tag = "2")]
     pub(super) conninfo: String,
     #[prost(string, tag = "3")]
     pub(super) snapshot: String,
+}
+
+#[derive(Message)]
+pub(super) struct SelectedTable {
+    #[prost(string, tag = "1")]
+    pub(super) schema: String,
+    #[prost(string, tag = "2")]
+    pub(super) name: String,
 }
 
 #[derive(Message)]
@@ -39,6 +47,10 @@ pub(super) struct FinishedPlan {
     pub(super) actions_ready: u64,
     #[prost(message, repeated, tag = "8")]
     pub(super) table_layouts: Vec<SourceTableLayout>,
+    #[prost(message, repeated, tag = "9")]
+    pub(super) copy_tables: Vec<SourceCopyTable>,
+    #[prost(message, repeated, tag = "10")]
+    pub(super) matched_relations: Vec<SourceRelation>,
 }
 
 #[derive(Message)]

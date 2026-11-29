@@ -2,6 +2,19 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 
 use super::selection::Archive;
 
+/// A relation from pg_dump's inventory, including relations with no column layout.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SourceRelation {
+    #[prost(uint32, tag = "1")]
+    pub relation_oid: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub schema: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub name: Vec<u8>,
+    #[prost(uint32, tag = "4")]
+    pub relation_kind: u32,
+}
+
 /// A source table whose columns pg_dump inspected. Text uses the source client encoding.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct SourceTableLayout {
@@ -19,6 +32,40 @@ pub struct SourceTableLayout {
     /// The PostgreSQL relpersistence byte ('p' for permanent, 'u' for unlogged).
     #[prost(uint32, tag = "6")]
     pub relation_persistence: u32,
+    #[prost(uint32, repeated, tag = "9")]
+    pub parent_oids: Vec<u32>,
+}
+
+/// An ordinary table-data entry selected by pg_dump.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SourceCopyTable {
+    #[prost(uint32, tag = "1")]
+    pub relation_oid: u32,
+    /// Optional SQL clause from extension configuration.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub filter_clause: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "3")]
+    pub partition_root: Option<SourcePartitionRoot>,
+}
+
+/// The hash partition root that receives this leaf's rows.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SourcePartitionRoot {
+    #[prost(uint32, tag = "2")]
+    pub selected_leaf_count: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub schema: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub name: Vec<u8>,
+}
+
+/// A node in the partition inventory, including nodes outside the COPY list.
+pub struct PartitionMember {
+    pub is_leaf: bool,
+    pub relation_oid: u32,
+    pub parent_oid: Option<u32>,
+    pub schema: Vec<u8>,
+    pub name: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -64,12 +111,17 @@ pub(crate) struct TableLayoutView {
     name: *const c_char,
     columns: *const ColumnLayoutView,
     column_count: usize,
+    parent_oids: *const u32,
+    parent_count: usize,
     relation_oid: u32,
     relation_kind: c_char,
     relation_persistence: c_char,
 }
 
-pub(crate) unsafe extern "C" fn receive(context: *mut c_void, layout: *const TableLayoutView) {
+pub(crate) unsafe extern "C" fn receive_table_layout(
+    context: *mut c_void,
+    layout: *const TableLayoutView,
+) {
     // The adapter owns these pointers for the duration of this call.
     let archive = unsafe { &mut *context.cast::<Archive>() };
     let layout = unsafe { &*layout };
@@ -85,6 +137,11 @@ pub(crate) unsafe extern "C" fn receive(context: *mut c_void, layout: *const Tab
         name: copy(layout.name),
         relation_kind: u32::from(layout.relation_kind as u8),
         relation_persistence: u32::from(layout.relation_persistence as u8),
+        parent_oids: if layout.parent_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(layout.parent_oids, layout.parent_count) }.to_vec()
+        },
         columns: columns
             .iter()
             .map(|column| SourceColumnLayout {
@@ -98,5 +155,53 @@ pub(crate) unsafe extern "C" fn receive(context: *mut c_void, layout: *const Tab
                 expression: (!column.expression.is_null()).then(|| copy(column.expression)),
             })
             .collect(),
+    });
+}
+
+pub(crate) unsafe extern "C" fn receive_copy(
+    context: *mut c_void,
+    relation_oid: u32,
+    filter_clause: *const c_char,
+) {
+    let archive = unsafe { &mut *context.cast::<Archive>() };
+    archive.copy_tables.push(SourceCopyTable {
+        relation_oid,
+        filter_clause: (!filter_clause.is_null())
+            .then(|| unsafe { CStr::from_ptr(filter_clause) }.to_bytes().to_vec()),
+        partition_root: None,
+    });
+}
+
+pub(crate) unsafe extern "C" fn receive_relation_identity(
+    context: *mut c_void,
+    relation_oid: u32,
+    schema: *const c_char,
+    name: *const c_char,
+    relation_kind: c_char,
+) {
+    let archive = unsafe { &mut *context.cast::<Archive>() };
+    archive.relations.push(SourceRelation {
+        relation_oid,
+        schema: unsafe { CStr::from_ptr(schema) }.to_bytes().to_vec(),
+        name: unsafe { CStr::from_ptr(name) }.to_bytes().to_vec(),
+        relation_kind: u32::from(relation_kind as u8),
+    });
+}
+
+pub(crate) unsafe extern "C" fn receive_partition_member(
+    context: *mut c_void,
+    relation_oid: u32,
+    parent_oid: u32,
+    schema: *const c_char,
+    name: *const c_char,
+    is_leaf: bool,
+) {
+    let archive = unsafe { &mut *context.cast::<Archive>() };
+    archive.partition_members.push(PartitionMember {
+        is_leaf,
+        relation_oid,
+        parent_oid: (parent_oid != 0).then_some(parent_oid),
+        schema: unsafe { CStr::from_ptr(schema) }.to_bytes().to_vec(),
+        name: unsafe { CStr::from_ptr(name) }.to_bytes().to_vec(),
     });
 }

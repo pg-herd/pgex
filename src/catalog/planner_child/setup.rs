@@ -1,9 +1,8 @@
 use crate::{
     connection::{Row, Session},
     snapshot::{SnapshotTimeouts, configure_timeouts},
-    table::QualifiedTable,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 pub(super) struct SourceState {
     pub(super) standby: bool,
@@ -50,37 +49,4 @@ pub(super) async fn setup(
         snapshot: row.try_get(0)?,
         backend_pid: row.try_get(1)?,
     })
-}
-
-/// Resolve only explicit pgex table names on the exported snapshot. Querying
-/// the catalogs by name does not open or lock the selected relations.
-pub(super) async fn selected_table_oids(
-    source: &Session,
-    tables: &[QualifiedTable],
-) -> Result<Vec<u32>> {
-    if tables.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (schemas, names): (Vec<_>, Vec<_>) = tables
-        .iter()
-        .map(|table| (table.schema().to_owned(), table.table().to_owned()))
-        .unzip();
-    let rows = source
-        .client()
-        .query(
-            "SELECT c.oid FROM generate_subscripts($1::text[], 1) AS s(i)
-         LEFT JOIN pg_namespace n ON n.nspname = ($1::text[])[i]
-         LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = ($2::text[])[i]
-                             AND c.relkind IN ('r', 'p')
-         ORDER BY i",
-            &[&schemas, &names],
-        )
-        .await?;
-    rows.into_iter()
-        .zip(tables)
-        .map(|(row, table)| {
-            let oid: Option<u32> = row.try_get(0)?;
-            oid.with_context(|| format!("Selected source table {table} is missing or is not a plain or partitioned table"))
-        })
-        .collect()
 }

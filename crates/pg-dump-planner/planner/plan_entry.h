@@ -15,7 +15,7 @@ typedef struct {
 
 typedef struct {
     int id;
-    uint32_t table_oid, partition_parent;
+    uint32_t table_oid;
     int completes, requires, extension;
 } PgexObjectLinks;
 

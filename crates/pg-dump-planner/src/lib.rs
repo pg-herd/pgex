@@ -2,9 +2,15 @@ mod plan;
 mod selection;
 mod table_layout;
 pub use plan::{SchemaAction, SchemaPlan};
-pub use table_layout::{SourceColumnLayout, SourceTableLayout};
+pub use table_layout::{
+    PartitionMember, SourceColumnLayout, SourceCopyTable, SourcePartitionRoot, SourceRelation,
+    SourceTableLayout,
+};
 
-use std::ffi::{CStr, c_char, c_void};
+use std::{
+    collections::HashSet,
+    ffi::{CStr, CString, c_char, c_void},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -14,6 +20,8 @@ pub enum Profile {
     Clone = 1,
     /// Include recorded schema prerequisites of selected tables.
     CloneSchemaOnly = 2,
+    /// Discover and lock tables for row transfer without generating schema actions.
+    TablesOnly = 3,
 }
 
 #[repr(C)]
@@ -21,14 +29,26 @@ struct Settings {
     standby: bool,
     full: bool,
     select_dependencies: bool,
-    selected: *const u32,
+    tables_only: bool,
+    lock_wait_timeout_ms: u32,
+    selected: *const SelectedTable,
     selected_count: usize,
     snapshot: *const c_char,
+}
+
+#[repr(C)]
+struct SelectedTable {
+    schema: *const c_char,
+    name: *const c_char,
 }
 
 pub struct NativePlan {
     pub actions: SchemaPlan,
     pub table_layouts: Vec<SourceTableLayout>,
+    pub copy_tables: Vec<SourceCopyTable>,
+    pub partition_members: Vec<PartitionMember>,
+    pub relations: Vec<SourceRelation>,
+    pub selected_table_oids: HashSet<u32>,
     pub discovery_start: u64,
     pub sort_start: u64,
     pub actions_start: u64,
@@ -41,9 +61,10 @@ pub struct NativePlan {
 pub unsafe fn discover_and_plan_schema(
     standby: bool,
     profile: Profile,
-    selected: &[u32],
+    selected: &[(CString, CString)],
     connection: std::ptr::NonNull<pq_sys::PGconn>,
     snapshot: &CStr,
+    lock_wait_timeout_ms: u32,
 ) -> NativePlan {
     unsafe extern "C" {
         fn pgex_discover_and_plan_schema(
@@ -52,16 +73,47 @@ pub unsafe fn discover_and_plan_schema(
             ctx: *mut c_void,
             receive: unsafe extern "C" fn(*mut c_void, *const plan::EntryView),
             record: unsafe extern "C" fn(*mut c_void, *const selection::ObjectLinks, i32),
-            receive_table: unsafe extern "C" fn(*mut c_void, *const table_layout::TableLayoutView),
+            receive_table_layout: unsafe extern "C" fn(
+                *mut c_void,
+                *const table_layout::TableLayoutView,
+            ),
+            receive_copy: unsafe extern "C" fn(*mut c_void, u32, *const c_char),
+            receive_selected_table: unsafe extern "C" fn(*mut c_void, u32),
+            receive_partition_member: unsafe extern "C" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *const c_char,
+                *const c_char,
+                bool,
+            ),
+            receive_relation_identity: unsafe extern "C" fn(
+                *mut c_void,
+                u32,
+                *const c_char,
+                *const c_char,
+                c_char,
+            ),
             discovery_start: *mut u64,
             sort_start: *mut u64,
             actions_start: *mut u64,
         );
     }
+    let mut seen = HashSet::new();
+    let selected: Vec<_> = selected
+        .iter()
+        .filter(|table| seen.insert(*table))
+        .map(|(schema, name)| SelectedTable {
+            schema: schema.as_ptr(),
+            name: name.as_ptr(),
+        })
+        .collect();
     let settings = Settings {
         standby,
         full: profile == Profile::Clone,
-        select_dependencies: profile != Profile::SchemaOnly,
+        select_dependencies: matches!(profile, Profile::Clone | Profile::CloneSchemaOnly),
+        tables_only: profile == Profile::TablesOnly,
+        lock_wait_timeout_ms,
         selected: selected.as_ptr(),
         selected_count: selected.len(),
         snapshot: snapshot.as_ptr(),
@@ -75,21 +127,26 @@ pub unsafe fn discover_and_plan_schema(
             (&raw mut archive).cast(),
             plan::receive,
             selection::record,
-            table_layout::receive,
+            table_layout::receive_table_layout,
+            table_layout::receive_copy,
+            selection::receive_selected_table,
+            table_layout::receive_partition_member,
+            table_layout::receive_relation_identity,
             &raw mut discovery_start,
             &raw mut sort_start,
             &raw mut actions_start,
         )
     };
-    let table_layouts = std::mem::take(&mut archive.table_layouts);
-    let actions = archive.finish(if settings.select_dependencies {
-        selected
-    } else {
-        &[]
-    });
+    if settings.select_dependencies {
+        archive.select_tables();
+    }
     NativePlan {
-        actions,
-        table_layouts,
+        actions: archive.plan,
+        table_layouts: archive.table_layouts,
+        copy_tables: archive.copy_tables,
+        partition_members: archive.partition_members,
+        relations: archive.relations,
+        selected_table_oids: archive.selected_tables,
         discovery_start,
         sort_start,
         actions_start,

@@ -1,5 +1,5 @@
 //! Select roots by table ownership, then walk prerequisites in the complete TOC.
-use super::{SchemaPlan, SourceTableLayout};
+use super::{PartitionMember, SchemaPlan, SourceCopyTable, SourceRelation, SourceTableLayout};
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
@@ -9,18 +9,25 @@ use std::{
 pub(crate) struct Archive {
     pub plan: SchemaPlan,
     pub table_layouts: Vec<SourceTableLayout>,
+    pub copy_tables: Vec<SourceCopyTable>,
+    pub relations: Vec<SourceRelation>,
+    pub partition_members: Vec<PartitionMember>,
     pub data_dependencies: HashMap<i32, Vec<i32>>,
+    pub selected_tables: HashSet<u32>,
     roots: HashMap<u32, Vec<i32>>,
-    partitions: HashMap<u32, Vec<u32>>,
     dependencies: HashMap<i32, Vec<i32>>,
     bootstrap: Vec<i32>,
+}
+
+pub(crate) unsafe extern "C" fn receive_selected_table(context: *mut c_void, oid: u32) {
+    let archive = unsafe { &mut *context.cast::<Archive>() };
+    archive.selected_tables.insert(oid);
 }
 
 #[repr(C)]
 pub(crate) struct ObjectLinks {
     id: i32,
     table_oid: u32,
-    partition_parent: u32,
     completes: i32,
     requires: i32,
     extension: i32,
@@ -43,13 +50,6 @@ pub(crate) unsafe extern "C" fn record(
     } else {
         if obj.table_oid != 0 {
             archive.roots.entry(obj.table_oid).or_default().push(obj.id);
-        }
-        if obj.partition_parent != 0 {
-            archive
-                .partitions
-                .entry(obj.partition_parent)
-                .or_default()
-                .push(obj.table_oid);
         }
         archive.link(obj.completes, obj.id);
         archive.link(obj.id, obj.requires);
@@ -80,26 +80,33 @@ impl Archive {
         }
     }
 
-    pub fn finish(mut self, selected: &[u32]) -> SchemaPlan {
-        if selected.is_empty() {
-            return self.plan;
+    pub fn select_tables(&mut self) {
+        let tables = &self.selected_tables;
+        if tables.is_empty() {
+            return;
         }
-        let tables = reachable(selected.iter().copied(), &self.partitions);
+        // A dependency can add a table's definition to a selective clone,
+        // while its rows still belong outside the requested table selection.
+        self.copy_tables
+            .retain(|job| tables.contains(&job.relation_oid));
         for entry in self.plan.pre_data.iter().chain(&self.plan.post_data) {
             self.dependencies
                 .entry(entry.id)
                 .or_default()
                 .extend(&entry.prerequisites);
         }
-        for (id, deps) in self.data_dependencies {
-            self.dependencies.entry(id).or_default().extend(deps);
+        for (id, deps) in &self.data_dependencies {
+            self.dependencies.entry(*id).or_default().extend(deps);
         }
         let roots = tables
             .iter()
             .filter_map(|oid| self.roots.get(oid))
             .flatten()
             .copied();
-        let keep = reachable(self.bootstrap.into_iter().chain(roots), &self.dependencies);
+        let keep = reachable(
+            self.bootstrap.iter().copied().chain(roots),
+            &self.dependencies,
+        );
         self.plan.pre_data.retain(|e| keep.contains(&e.id));
         self.plan.post_data.retain(|e| keep.contains(&e.id));
         self.plan.prerequisite_table_ids = self
@@ -110,7 +117,6 @@ impl Archive {
             .filter(|e| e.description == b"TABLE" && !tables.contains(&e.catalog_oid))
             .map(|e| e.id)
             .collect();
-        self.plan
     }
 }
 
@@ -130,17 +136,19 @@ mod tests {
             prerequisites,
             ..Default::default()
         };
-        let archive = Archive {
+        let mut archive = Archive {
             plan: SchemaPlan {
                 pre_data: vec![entry(8, vec![]), entry(2, vec![])],
                 post_data: vec![entry(5, vec![4, 4])],
                 ..Default::default()
             },
             roots: [(100, vec![5])].into(),
+            selected_tables: [100].into(),
             data_dependencies: [(4, vec![5, 2])].into(),
             ..Default::default()
         };
-        let plan = archive.finish(&[100]);
+        archive.select_tables();
+        let plan = archive.plan;
         assert_eq!(plan.pre_data, [entry(2, vec![])]);
         assert_eq!(plan.post_data, [entry(5, vec![4, 4])]);
     }

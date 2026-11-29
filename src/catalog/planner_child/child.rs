@@ -3,12 +3,14 @@ use crate::connection::Connector;
 use anyhow::{Context, Result, ensure};
 use pg_dump_planner::Profile;
 use std::{
+    collections::HashSet,
     ffi::CString,
     os::fd::{AsFd, FromRawFd, OwnedFd},
 };
 use tokio::net::unix::pipe::{Receiver, Sender};
 
 use super::{
+    hash_partitions::prepare_hash_partition_copies,
     protocol::{
         FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, Startup, read_frame, write_message,
     },
@@ -53,8 +55,14 @@ pub async fn run() -> Result<()> {
     let source = connector.connect().await?;
     let connected = monotonic_ns();
     let snapshot = CString::new(snapshot).context("Invalid source snapshot ID")?;
+    let selected = selected
+        .into_iter()
+        .map(|table| Ok((CString::new(table.schema)?, CString::new(table.name)?)))
+        .collect::<Result<Vec<_>>>()
+        .context("Invalid selected table name")?;
     let mut guard = source.client().connection().await?;
     let connection = guard.get().await?.as_raw();
+    let server_version = unsafe { pq_sys::PQserverVersion(connection.as_ptr()) };
     let transaction = unsafe { pq_sys::PQtransactionStatus(connection.as_ptr()) };
     ensure!(
         transaction == pq_sys::PGTransactionStatusType::PQTRANS_IDLE,
@@ -62,18 +70,39 @@ pub async fn run() -> Result<()> {
     );
     // This is the one-shot planner process. The guard gives C exclusive
     // access to the live, idle connection until the call returns.
-    let plan = unsafe {
+    let mut plan = unsafe {
         pg_dump_planner::discover_and_plan_schema(
-            standby, profile, &selected, connection, &snapshot,
+            standby, profile, &selected, connection, &snapshot, 0,
         )
     };
 
-    let actions_ready = monotonic_ns();
     drop(guard);
+    if server_version >= 110000
+        && let Err(error) = prepare_hash_partition_copies(&source, &mut plan).await
+    {
+        // Report the error before the kernel closes the reply pipe. The
+        // parent reaps the planner as soon as it sees an incomplete reply.
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
+    let selected_names: HashSet<_> = selected
+        .iter()
+        .map(|(schema, name)| (schema.as_bytes(), name.as_bytes()))
+        .collect();
+    let matched_relations = plan
+        .relations
+        .into_iter()
+        .filter(|relation| {
+            selected_names.contains(&(relation.schema.as_slice(), relation.name.as_slice()))
+        })
+        .collect();
+    let actions_ready = monotonic_ns();
 
     let finished_plan = FinishedPlan {
         actions: plan.actions,
         table_layouts: plan.table_layouts,
+        copy_tables: plan.copy_tables,
+        matched_relations,
         startup_received,
         connected,
         discovery_start: plan.discovery_start,

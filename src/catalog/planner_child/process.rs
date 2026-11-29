@@ -2,15 +2,17 @@
 
 use super::{
     lease::CloneSourceLease,
+    plan::Planned,
     protocol::{
-        FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, Startup, read_frame, write_message,
+        FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, SelectedTable, Startup, read_frame,
+        write_message,
     },
-    setup::{self, selected_table_oids},
+    setup,
     timing::{PlannerTiming, monotonic_ns},
 };
 use crate::{connection::Connector, snapshot::SnapshotTimeouts, table::QualifiedTable};
 use anyhow::{Context, Result, bail, ensure};
-use pg_dump_planner::{Profile, SchemaPlan, SourceTableLayout};
+use pg_dump_planner::Profile;
 use std::{
     io::{self, Write, pipe},
     os::fd::{AsFd, AsRawFd, BorrowedFd},
@@ -23,14 +25,6 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, Command},
     task::JoinHandle,
 };
-
-pub struct Planned {
-    pub actions: SchemaPlan,
-    /// Ordinary and partitioned tables inspected during discovery.
-    pub table_layouts: Vec<SourceTableLayout>,
-    pub timing: PlannerTiming,
-    pub backend_pid: i32,
-}
 
 pub struct PlannerChild {
     process: Child,
@@ -47,6 +41,8 @@ impl PlannerChild {
     ///
     /// The child returns the plan while its transaction is still open. Keep the
     /// returned lease until the last source COPY finishes.
+    /// The caller can validate the requested tables on the returned plan and
+    /// finish the lease if it rejects the plan.
     pub async fn start(
         command: Command,
         connector: &Connector,
@@ -59,8 +55,6 @@ impl PlannerChild {
         let connected = monotonic_ns();
         let state = setup::setup(&exporter, exporter_timeouts).await?;
         let configured = monotonic_ns();
-        let selected = selected_table_oids(&exporter, tables).await?;
-        let selection_done = monotonic_ns();
         let (reply_reader, reply_writer) = pipe()?;
         let mut process = spawn(command, reply_writer.as_fd())?;
         drop(reply_writer);
@@ -69,24 +63,32 @@ impl PlannerChild {
             replies: Receiver::from_owned_fd(reply_reader.into())?,
             process,
         };
-        write_message(
-            &mut planner_child.requests,
-            &Startup {
-                standby: state.standby,
-                profile: profile as i32,
-                selected,
-                conninfo: connector.resolved_conninfo().to_str()?.to_owned(),
-                snapshot: state.snapshot.clone(),
-            },
-        )
-        .await?;
+        let startup = Startup {
+            standby: state.standby,
+            profile: profile as i32,
+            selected: tables
+                .iter()
+                .map(|table| SelectedTable {
+                    schema: table.schema().into(),
+                    name: table.table().into(),
+                })
+                .collect(),
+            conninfo: connector.resolved_conninfo().to_str()?.to_owned(),
+            snapshot: state.snapshot.clone(),
+        };
+        write_message(&mut planner_child.requests, &startup).await?;
         let diagnostics = tokio::spawn(read_diagnostics(
             planner_child.process.stderr.take().expect("piped stderr"),
         ));
-        let finished_plan: FinishedPlan = match read_frame(&mut planner_child.replies)
-            .await
-            .and_then(|reply| reply.context("Incomplete planner frame header"))
-        {
+        let reply = tokio::select! {
+            error = exporter.client().wait_for_disconnect() => {
+                Err(error.context("Source coordinator session disconnected during discovery"))
+            }
+            reply = read_frame(&mut planner_child.replies) => {
+                reply.and_then(|reply| reply.context("Incomplete planner frame header"))
+            }
+        };
+        let finished_plan: FinishedPlan = match reply {
             Ok(plan) => plan,
             Err(error) => {
                 let _ = planner_child.process.kill().await;
@@ -105,7 +107,7 @@ impl PlannerChild {
         }
         ensure!(
             [
-                selection_done,
+                configured,
                 finished_plan.startup_received,
                 finished_plan.connected,
                 finished_plan.discovery_start,
@@ -130,14 +132,15 @@ impl PlannerChild {
         let plan = Planned {
             actions: finished_plan.actions,
             table_layouts: finished_plan.table_layouts,
+            copy_tables: finished_plan.copy_tables,
+            matched_relations: finished_plan.matched_relations,
             timing: PlannerTiming {
                 stages: [
                     ("parent_connect", connected - started),
                     ("parent_setup_export", configured - connected),
-                    ("table_selection", selection_done - configured),
                     (
                         "child_launch_startup",
-                        finished_plan.startup_received - selection_done,
+                        finished_plan.startup_received - configured,
                     ),
                     (
                         "child_connect",

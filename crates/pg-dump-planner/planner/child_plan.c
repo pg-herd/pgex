@@ -6,8 +6,14 @@
 #include "fe_utils/string_utils.h"
 
 typedef struct {
-    bool standby, full, select_dependencies;
-    const Oid *selected;
+    const char *schema;
+    const char *name;
+} PgexSelectedTable;
+
+typedef struct {
+    bool standby, full, select_dependencies, tables_only;
+    uint32_t lock_wait_timeout_ms;
+    const PgexSelectedTable *selected;
     size_t selected_count;
     const char *snapshot;
 } PgexSettings;
@@ -40,7 +46,13 @@ static void emit_table_layout(PgexReceiveTableLayout receive, void *context, con
 {
     PgexColumnLayout *columns = NULL;
     size_t count = 0;
+    Oid *parents = NULL;
 
+    if (table->numParents > 0) {
+        parents = pg_malloc_array(Oid, table->numParents);
+        for (int i = 0; i < table->numParents; i++)
+            parents[i] = table->parents[i]->dobj.catId.oid;
+    }
     if (table->numatts > 0)
         columns = pg_malloc_array(PgexColumnLayout, table->numatts);
     for (int i = 0; i < table->numatts; i++) {
@@ -62,12 +74,15 @@ static void emit_table_layout(PgexReceiveTableLayout receive, void *context, con
         .name = table->dobj.name,
         .columns = columns,
         .column_count = count,
+        .parent_oids = parents,
+        .parent_count = table->numParents,
         .relation_oid = table->dobj.catId.oid,
         .relation_kind = table->relkind,
         .relation_persistence = table->relpersistence,
     };
     receive(context, &layout);
     pg_free(columns);
+    pg_free(parents);
 }
 
 /* CLOCK_MONOTONIC is shared by the parent and child on this host. */
@@ -79,9 +94,48 @@ static uint64_t monotonic_ns(void)
     return (uint64_t) now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
 }
 
+typedef void (*PgexReceiveSelectedTable)(void *, Oid);
+
+static void emit_discovery_results(void *context, const TableInfo *tables, int num_tables,
+                                   const SimpleOidList *selection, bool has_selection,
+                                   bool dump_data, PgexReceiveTableLayout receive_table_layout,
+                                   PgexReceiveCopyTable receive_copy,
+                                   PgexReceiveSelectedTable receive_selected_table,
+                                   PgexReceivePartitionMember receive_partition_member,
+                                   PgexReceiveRelationIdentity receive_relation_identity)
+{
+    for (const SimpleOidListCell *cell = selection->head; cell; cell = cell->next)
+        receive_selected_table(context, cell->val);
+    for (int i = 0; i < num_tables; i++) {
+        const TableInfo *table = &tables[i];
+        if (has_selection)
+            receive_relation_identity(context, table->dobj.catId.oid,
+                                      table->dobj.namespace->dobj.name,
+                                      table->dobj.name, table->relkind);
+        if (table->interesting &&
+            (table->relkind == RELKIND_RELATION || table->relkind == RELKIND_PARTITIONED_TABLE))
+            emit_table_layout(receive_table_layout, context, table);
+        if (dump_data && (table->ispartition || table->relkind == RELKIND_PARTITIONED_TABLE)) {
+            Assert(!table->ispartition || table->numParents == 1);
+            Oid parent_oid = table->ispartition ? table->parents[0]->dobj.catId.oid : InvalidOid;
+            receive_partition_member(context, table->dobj.catId.oid, parent_oid,
+                                     table->dobj.namespace->dobj.name, table->dobj.name,
+                                     table->relkind != RELKIND_PARTITIONED_TABLE);
+        }
+        if (dump_data && table->relkind == RELKIND_RELATION &&
+            table->dataObj && table->dataObj->dobj.objType == DO_TABLE_DATA)
+            receive_copy(context, table->dobj.catId.oid, table->dataObj->filtercond);
+    }
+}
+
 void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connection,
                                   void *context, PgexReceiveEntry receive, PgexRecordObject record,
-                                  PgexReceiveTableLayout receive_table, uint64_t *discovery_start,
+                                  PgexReceiveTableLayout receive_table_layout,
+                                  PgexReceiveCopyTable receive_copy,
+                                  PgexReceiveSelectedTable receive_selected_table,
+                                  PgexReceivePartitionMember receive_partition_member,
+                                  PgexReceiveRelationIdentity receive_relation_identity,
+                                  uint64_t *discovery_start,
                                   uint64_t *sort_start, uint64_t *actions_start)
 {
     bool full = settings->full;
@@ -93,12 +147,10 @@ void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connect
     Archive *fout = &archive.public;
     DumpOptions dopt;
     InitDumpOptions(&dopt);
-    dopt.dumpData = full;
+    dopt.dumpData = full || settings->tables_only;
     bool filter_clone = settings->select_dependencies && settings->selected_count > 0;
     dopt.include_everything = settings->select_dependencies || settings->selected_count == 0;
     dopt.outputLOs = full && dopt.include_everything;
-    for (size_t i = 0; !settings->select_dependencies && i < settings->selected_count; i++)
-        simple_oid_list_append(&table_include_oids, settings->selected[i]);
     dopt.outputCreateDB = true;
     archive.mode = archModeWrite;
     archive.format = archCustom;
@@ -114,21 +166,45 @@ void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connect
     archive.archiveRemoteVersion = fout->remoteVersionStr;
     fout->isStandby = settings->standby;
     setup_connection(fout, NULL, settings->snapshot, NULL);
+    /* setup_connection resets lock_timeout. Apply the limit for this transaction. */
+    if (settings->lock_wait_timeout_ms) {
+        char *query = psprintf("SET LOCAL lock_timeout = %u", settings->lock_wait_timeout_ms);
+        ExecuteSqlStatement(fout, query);
+        pg_free(query);
+    }
     if (fout->isStandby)
         dopt.no_unlogged_table_data = true;
     g_last_builtin_oid = FirstNormalObjectId - 1;
     *discovery_start = monotonic_ns();
+    SimpleOidList clone_selection = {0};
+    SimpleOidList *selection = filter_clone ? &clone_selection : &table_include_oids;
+    if (settings->selected_count > 0) {
+        SimpleStringList patterns = {0};
+        for (size_t i = 0; i < settings->selected_count; i++) {
+            const PgexSelectedTable *table = &settings->selected[i];
+            simple_string_list_append(&patterns, fmtQualifiedId(table->schema, table->name));
+        }
+        /* Clone needs the full inventory to discover schema prerequisites. */
+        /* The parent validates which explicitly requested names matched. */
+        expand_table_name_patterns(fout, &patterns, selection, false,
+                                   filter_clone || settings->tables_only);
+        simple_string_list_destroy(&patterns);
+    }
     collectRoleNames(fout);
     int numTables, numObjs;
     TableInfo *tables = getSchemaData(fout, &numTables);
-    for (int i = 0; i < numTables; i++) {
-        const TableInfo *table = &tables[i];
-        if (table->interesting &&
-            (table->relkind == RELKIND_RELATION || table->relkind == RELKIND_PARTITIONED_TABLE))
-            emit_table_layout(receive_table, context, table);
+    if (dopt.dumpData)
+        getTableData(&dopt, tables, numTables, 0);
+    emit_discovery_results(context, tables, numTables, selection,
+                           settings->selected_count > 0, dopt.dumpData,
+                           receive_table_layout, receive_copy, receive_selected_table,
+                           receive_partition_member, receive_relation_identity);
+    simple_oid_list_destroy(&clone_selection);
+    if (settings->tables_only) {
+        *sort_start = *actions_start = monotonic_ns();
+        return;
     }
     if (full) {
-        getTableData(&dopt, tables, numTables, 0);
         buildMatViewRefreshDependencies(fout);
         if (dopt.outputLOs)
             getLOs(fout);

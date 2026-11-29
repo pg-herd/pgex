@@ -36,8 +36,6 @@ record_object(PgexRecordObject record, void *context, DumpableObject *obj,
         case DO_TABLE: {
             TableInfo *relation = (TableInfo *) obj;
             links.table_oid = obj->catId.oid;
-            if (relation->ispartition && relation->numParents == 1)
-                links.partition_parent = relation->parents[0]->dobj.catId.oid;
             if (OidIsValid(relation->owning_tab)) {
                 TableInfo *owner = findTableByOid(relation->owning_tab);
                 links.table_oid = relation->owning_tab;

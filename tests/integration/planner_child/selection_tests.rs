@@ -46,6 +46,7 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
             ),
         )
         .await??;
+        result.validate_selected_tables(&selected)?;
         let locks=sql.query_one("SELECT
             EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND relation='chosen'::regclass AND mode='AccessShareLock' AND granted),
             EXISTS(SELECT FROM pg_locks WHERE pid=$1 AND relation='omitted'::regclass)", &[&result.backend_pid]).await?;
@@ -122,6 +123,22 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         assert_eq!(trace.matches("statement: LOCK TABLE ").count(), 1);
         assert!(!lock_line.contains(&exporter_pid));
         assert!(trace.find(inventory).unwrap() < trace.find(lock).unwrap());
+        assert!(!trace.contains("SELECT c.oid FROM generate_subscripts"));
+        if full {
+            let chosen = result
+                .table_layouts
+                .iter()
+                .find(|layout| layout.name == b"chosen")
+                .expect("chosen table layout");
+            let copy_oids: Vec<_> = result
+                .copy_tables
+                .iter()
+                .map(|entry| entry.relation_oid)
+                .collect();
+            assert_eq!(copy_oids, [chosen.relation_oid]);
+        } else {
+            assert!(result.copy_tables.is_empty());
+        }
         let mut expected = if full {
             archive::stock(&db, source_lease.snapshot_id(), true, &[])?
         } else {
@@ -134,18 +151,50 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         assert!(!result.actions.pre_data.iter().any(|e| e.tag == b"omitted"));
         source_lease.finish().await?;
     }
+    let before_failure = db.stderr().await?;
     let selection = ["public.chosen".parse()?, "public.missing".parse()?];
-    let failure = PlannerChild::start(
+    let (source_lease, plan) = PlannerChild::start(
         planner_command(None)?,
         &connector,
         Profile::Clone,
         &selection,
         Default::default(),
     )
-    .await
-    .err()
-    .expect("a missing selected table must fail the plan");
-    assert!(format!("{failure:#}").contains(r#""public"."missing""#));
+    .await?;
+    let failure = plan
+        .validate_selected_tables(&selection)
+        .expect_err("a missing selected table must fail validation");
+    source_lease.finish().await?;
+    assert!(format!("{failure:#}").contains("No table layout found for public.missing"));
+    let log = db.stderr().await?;
+    let trace = log
+        .strip_prefix(&before_failure)
+        .expect("appended server log");
+    assert!(trace.contains("LOCK TABLE public.chosen"));
+    sql.batch_execute("BEGIN; LOCK TABLE public.chosen IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK")
+        .await?;
+
+    sql.batch_execute("CREATE VIEW public.unsupported AS SELECT * FROM public.chosen")
+        .await?;
+    for (name, expected) in [
+        ("public.missing", "No table layout found for public.missing"),
+        ("public.unsupported", "is not a plain or partitioned table"),
+    ] {
+        let selected = [name.parse()?];
+        let (source_lease, plan) = PlannerChild::start(
+            planner_command(None)?,
+            &connector,
+            Profile::SchemaOnly,
+            &selected,
+            Default::default(),
+        )
+        .await?;
+        let failure = plan
+            .validate_selected_tables(&selected)
+            .expect_err("invalid selection must fail validation");
+        source_lease.finish().await?;
+        assert!(format!("{failure:#}").contains(expected), "{failure:#}");
+    }
     Ok(())
 }
 
