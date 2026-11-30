@@ -146,9 +146,16 @@ async fn row_security_overrides_are_opt_in_and_independent() -> Result<()> {
         let statements = &log[previous_log_len..];
         let source_sets =
             statement_backends(statements, |sql| sql == "SET LOCAL row_security = off");
-        let target_sets = statement_backends(statements, |sql| sql == "SET row_security = off");
+        let destination = statement_backends(statements, |sql| {
+            sql.starts_with(r#"COPY "public"."events""#)
+        });
+        assert_eq!(destination.len(), 1, "{statements}");
+        let target_sets = statement_backends(statements, |sql| sql == "SET row_security = off")
+            .into_iter()
+            .filter(|pid| *pid == destination[0])
+            .count();
         assert_eq!(source_sets.len(), source, "{flags:?}: {statements}");
-        assert_eq!(target_sets.len(), target, "{flags:?}: {statements}");
+        assert_eq!(target_sets, target, "{flags:?}: {statements}");
         previous_log_len = log.len();
     }
     Ok(())
