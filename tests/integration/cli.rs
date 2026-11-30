@@ -269,15 +269,26 @@ fn config_command(
 }
 
 #[tokio::test]
-async fn cli_validates_destination_layouts_and_reports_mismatches() -> Result<()> {
+async fn cli_uses_destination_enum_during_copy() -> Result<()> {
     let source = PostgresTestDatabase::start().await?;
     let target = PostgresTestDatabase::start().await?;
     let source_session = source.connector().await?.connect().await?;
     let target_session = target.connector().await?.connect().await?;
-    let layout = "CREATE TYPE public.priority AS ENUM ('low', 'high');
-                  CREATE TABLE public.events (company_id bigint, priority public.priority NOT NULL);";
-    source_session.client().batch_execute(layout).await?;
-    target_session.client().batch_execute(layout).await?;
+    let table = "CREATE TABLE public.events (first public.priority, second public.priority);";
+    source_session
+        .client()
+        .batch_execute(&format!(
+            "CREATE TYPE public.priority AS ENUM ('low', 'high');
+             {table}
+             INSERT INTO public.events VALUES ('low', 'high');"
+        ))
+        .await?;
+    target_session
+        .client()
+        .batch_execute(&format!(
+            "CREATE TYPE public.priority AS ENUM ('high', 'low'); {table}"
+        ))
+        .await?;
 
     let run = || {
         let mut command = Command::new(pgex_binary());
@@ -296,61 +307,43 @@ async fn cli_validates_destination_layouts_and_reports_mismatches() -> Result<()
         command
     };
 
-    let matching = run().output().await?;
+    let copied = run().output().await?;
     assert!(
-        matching.status.success(),
+        copied.status.success(),
         "{}",
-        String::from_utf8_lossy(&matching.stderr)
+        String::from_utf8_lossy(&copied.stderr)
     );
-    assert_eq!(matching.stdout, b"Sync complete.\n");
+    assert_eq!(copied.stdout, b"Sync complete.\n");
+    let row = target_session
+        .client()
+        .query_one(
+            "SELECT first::text, second::text, first < second FROM public.events",
+            &[],
+        )
+        .await?;
+    assert_eq!(row.get::<String, _>(0), "low");
+    assert_eq!(row.get::<String, _>(1), "high");
+    assert!(!row.get::<bool, _>(2));
 
     target_session
         .client()
-        .batch_execute(
-            "DROP TABLE public.events;
-         DROP TYPE public.priority;
-         CREATE TYPE public.priority AS ENUM ('high', 'low');
-         CREATE TABLE public.events (company_id bigint, priority public.priority NOT NULL);",
-        )
+        .batch_execute("ALTER TYPE public.priority RENAME VALUE 'high' TO 'unavailable';")
         .await?;
-    let mismatch = run().arg("--no-target-locks").output().await?;
+    let mismatch = run().output().await?;
     assert!(!mismatch.status.success());
     let error = String::from_utf8_lossy(&mismatch.stderr);
     assert!(
-        error.contains(r#"Layout mismatch for "public"."events""#),
-        "{error}"
-    );
-    assert!(
-        error.contains(r#"Column "priority" type differs"#),
-        "{error}"
-    );
-    assert!(
-        error.contains(r#"["low", "high"]"#) && error.contains(r#"["high", "low"]"#),
-        "{error}"
+        error.contains(r#"invalid input value for enum priority: "high""#)
+            || error.contains(r#"invalid input value for enum public.priority: "high""#),
+        "{error}",
     );
 
-    source_session
-        .client()
-        .execute("INSERT INTO public.events VALUES (1, 'low')", &[])
-        .await?;
-    target_session
-        .client()
-        .execute("INSERT INTO public.events VALUES (1, 'high')", &[])
-        .await?;
-    let validation_disabled = run()
-        .args(["--target-validate-layouts", "false"])
-        .output()
-        .await?;
-    assert!(
-        validation_disabled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&validation_disabled.stderr)
-    );
     let row = target_session
         .client()
-        .query_one("SELECT priority::text FROM public.events", &[])
+        .query_one("SELECT first::text, second::text FROM public.events", &[])
         .await?;
     assert_eq!(row.get::<String, _>(0), "low");
+    assert_eq!(row.get::<String, _>(1), "unavailable");
 
     target_session
         .client()

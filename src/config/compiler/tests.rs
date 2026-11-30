@@ -87,7 +87,6 @@ fn applies_explicit_values_including_false_and_zero_then_fills_defaults() {
     assert!(!compiled.target.transfer.skip_delete);
     assert!(!compiled.target.transfer.no_locks);
     assert_eq!(compiled.target.transfer.workers.get(), 4);
-    assert!(compiled.target.transfer.validate_layouts);
     assert_eq!(compiled.target.transfer.commit_group_mib.get(), 32);
     assert!(matches!(
         compiled.source.selection.tables,

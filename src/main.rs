@@ -64,7 +64,6 @@ async fn main() -> Result<()> {
     let target = PostgresTarget::new(
         target,
         PostgresTargetOptions {
-            validate_layouts: config.target.transfer.validate_layouts,
             no_locks: config.target.transfer.no_locks,
             workers: config.target.transfer.workers,
             commit_group_mib: config.target.transfer.commit_group_mib,

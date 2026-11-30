@@ -25,7 +25,6 @@ fn omitted_cli_settings_are_left_for_the_compiler() {
     assert!(settings.target.session.row_security_off.is_none());
     assert!(settings.target.session.replica_role.is_none());
     assert!(settings.target.transfer.workers.is_none());
-    assert!(settings.target.transfer.validate_layouts.is_none());
     assert!(settings.target.transfer.no_locks.is_none());
     assert!(settings.target.transfer.skip_delete.is_none());
     assert!(settings.target.transfer.truncate.is_none());
@@ -66,8 +65,6 @@ fn preserves_bare_switches_and_explicit_false() {
         "--target-skip-delete",
         "--target-truncate",
         "--no-target-locks",
-        "--target-validate-layouts",
-        "false",
     ])
     .unwrap()
     .into_input()
@@ -81,7 +78,6 @@ fn preserves_bare_switches_and_explicit_false() {
     assert_eq!(settings.target.transfer.skip_delete, Some(true));
     assert_eq!(settings.target.transfer.truncate, Some(true));
     assert_eq!(settings.target.transfer.no_locks, Some(true));
-    assert_eq!(settings.target.transfer.validate_layouts, Some(false));
 }
 
 #[test]
@@ -174,6 +170,14 @@ fn rejects_malformed_parameter_arguments_without_echoing_supplied_values() {
         assert!(message.contains("--param"), "{message}");
         assert!(!message.contains("private-value"), "{message}");
     }
+}
+
+#[test]
+fn rejects_the_removed_destination_validation_option() {
+    let error = Cli::try_parse_from(["pgex", "--target-validate-layouts", "true"])
+        .err()
+        .expect("layout validation is no longer a CLI option");
+    assert_eq!(error.kind(), ErrorKind::UnknownArgument);
 }
 
 #[test]

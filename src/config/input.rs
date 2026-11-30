@@ -112,7 +112,6 @@ pub struct PostgresSessionInput {
 pub struct PostgresTransferInput {
     pub workers: Option<NonZeroUsize>,
     pub commit_group_mib: Option<NonZeroU32>,
-    pub validate_layouts: Option<bool>,
     pub no_locks: Option<bool>,
     pub skip_delete: Option<bool>,
     pub truncate: Option<bool>,

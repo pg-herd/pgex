@@ -30,7 +30,6 @@ target:
   transfer:
     workers: 8
     commit_group_mib: 32
-    validate_layouts: true
     no_locks: false
     skip_delete: false
     truncate: false

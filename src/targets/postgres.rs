@@ -13,8 +13,7 @@ use anyhow::{Context, Result};
 use tokio::io::{self, AsyncWriteExt};
 
 use crate::{
-    catalog::{CatalogReader, validate_layouts},
-    connection::{Connector, Session},
+    connection::Connector,
     plan::planner::SyncPlan,
     predicate::Predicate,
     snapshot::SnapshotReaders,
@@ -28,7 +27,6 @@ pub const DEFAULT_PARALLEL_TRANSFERS: NonZeroUsize = NonZeroUsize::new(8).unwrap
 pub const DEFAULT_COMMIT_GROUP_MIB: NonZeroU32 = NonZeroU32::new(32).unwrap();
 
 pub struct PostgresTargetOptions {
-    pub validate_layouts: bool,
     pub no_locks: bool,
     pub workers: NonZeroUsize,
     pub commit_group_mib: NonZeroU32,
@@ -47,31 +45,15 @@ struct PostgresTable {
 
 pub struct PostgresTarget {
     connector: Connector,
-    catalog: CatalogReader,
     options: Arc<PostgresTargetOptions>,
 }
 
 impl PostgresTarget {
     pub fn new(connector: Connector, options: PostgresTargetOptions) -> Self {
         Self {
-            catalog: CatalogReader::new(connector.clone()),
             connector,
             options: Arc::new(options),
         }
-    }
-
-    async fn validate_on(
-        &self,
-        session: &Session,
-        tables: &[QualifiedTable],
-        plan: &SyncPlan<'_>,
-    ) -> Result<()> {
-        let target = self
-            .catalog
-            .read_tables_on(session, tables)
-            .await
-            .context("Read destination table layouts")?;
-        validate_layouts(plan.tables.iter().map(|table| table.layout), &target.tables)
     }
 }
 
@@ -140,21 +122,11 @@ impl Target for PostgresTarget {
         };
 
         if self.options.no_locks || self.options.truncate {
-            if self.options.validate_layouts {
-                self.connector
-                    .with_connection(async |session| self.validate_on(session, &tables, plan).await)
-                    .await?;
-            }
             return transfer().await;
         }
 
-        with_locked_tables(&self.connector, &tables, async |session| {
-            if self.options.validate_layouts {
-                self.validate_on(session, &tables, plan).await?;
-            }
-            transfer().await
-        })
-        .await
-        .context("Run with destination tables locked")
+        with_locked_tables(&self.connector, &tables, async |_| transfer().await)
+            .await
+            .context("Run with destination tables locked")
     }
 }

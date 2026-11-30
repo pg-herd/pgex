@@ -13,7 +13,7 @@ pub struct Catalog {
 #[derive(Debug, Eq, PartialEq)]
 pub struct TableLayout {
     pub name: QualifiedTable,
-    /// Local to the database. Use `has_same_columns` to compare layouts across databases.
+    /// Local to the database.
     pub relation_oid: u32,
     pub columns: Vec<ColumnLayout>,
 }
@@ -21,11 +21,6 @@ pub struct TableLayout {
 impl TableLayout {
     pub(crate) fn has_column(&self, name: &str) -> bool {
         self.columns.iter().any(|column| column.name == name)
-    }
-
-    /// Compares ordered column metadata, including the label order of scalar enums.
-    pub fn has_same_columns(&self, other: &Self) -> bool {
-        self.columns == other.columns
     }
 }
 
@@ -142,35 +137,4 @@ fn group_layout_rows(rows: Vec<LayoutRow>) -> Vec<TableLayout> {
         }
     }
     layouts
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ColumnLayout, PgType, TableLayout};
-
-    fn layout(relation_oid: u32, labels: [&str; 2]) -> TableLayout {
-        TableLayout {
-            name: "public.events".parse().unwrap(),
-            relation_oid,
-            columns: vec![ColumnLayout {
-                name: "priority".into(),
-                data_type: PgType {
-                    schema: "public".into(),
-                    name: "priority".into(),
-                    modifier: -1,
-                    enum_labels: Some(labels.map(str::to_owned).into()),
-                },
-                nullable: false,
-                generated: false,
-            }],
-        }
-    }
-
-    #[test]
-    fn compares_enum_order_across_databases_without_comparing_relation_oids() {
-        let source = layout(100, ["low", "high"]);
-
-        assert!(source.has_same_columns(&layout(200, ["low", "high"])));
-        assert!(!source.has_same_columns(&layout(200, ["high", "low"])));
-    }
 }

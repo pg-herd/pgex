@@ -178,10 +178,6 @@ pub(super) fn postgres_transfer(
             .commit_group_mib
             .or(file.commit_group_mib)
             .unwrap_or(DEFAULT_COMMIT_GROUP_MIB),
-        validate_layouts: cli
-            .validate_layouts
-            .or(file.validate_layouts)
-            .unwrap_or(true),
         no_locks: cli.no_locks.or(file.no_locks).unwrap_or_default(),
         skip_delete: cli.skip_delete.or(file.skip_delete).unwrap_or_default(),
         truncate: cli.truncate.or(file.truncate).unwrap_or_default(),

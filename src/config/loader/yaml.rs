@@ -89,7 +89,6 @@ fn file_settings(document: schema::Document, path: &Path) -> Result<ConfigInput>
             transfer: PostgresTransferInput {
                 workers: target.transfer.workers,
                 commit_group_mib: target.transfer.commit_group_mib,
-                validate_layouts: target.transfer.validate_layouts,
                 no_locks: target.transfer.no_locks,
                 skip_delete: target.transfer.skip_delete,
                 truncate: target.transfer.truncate,

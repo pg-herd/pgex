@@ -125,11 +125,7 @@ pub(crate) struct Cli {
     #[arg(hide_short_help = true, long, value_name = "BOOL", hide_possible_values = true, help_heading = "Destination", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     target_row_security_off: Option<bool>,
 
-    /// Compare source and destination table layouts before transfer.
-    #[arg(hide_short_help = true, long, value_name = "BOOL", hide_possible_values = true, help_heading = "Transfers", action = clap::ArgAction::Set)]
-    target_validate_layouts: Option<bool>,
-
-    /// Skip job-wide destination locks. Layout validation still applies.
+    /// Skip job-wide destination locks.
     #[arg(hide_short_help = true, long, value_name = "BOOL", hide_possible_values = true, help_heading = "Transfers", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     no_target_locks: Option<bool>,
 
@@ -272,7 +268,6 @@ impl Cli {
                         transfer: PostgresTransferInput {
                             workers: self.target_parallel_transfers,
                             commit_group_mib: self.target_commit_group_mib,
-                            validate_layouts: self.target_validate_layouts,
                             no_locks: self.no_target_locks,
                             skip_delete: self.target_skip_delete,
                             truncate: self.target_truncate,

@@ -444,11 +444,10 @@ NOWAIT` on that source table and its descendants. If conflicting DDL is already
 queued, pgex reports the table and fails the job. Once acquired, the lock lasts
 until the worker’s source transaction ends.
 
-Destination table read locks and layout validation are enabled by default. Use
-`--no-target-locks` to skip those destination locks; it does not disable layout
-validation or source locks. Avoid schema changes during an unlocked transfer and
-concurrent writes to destination rows being refreshed. Layout validation can be
-disabled separately with `--target-validate-layouts false`.
+Destination table read locks are enabled by default. Use `--no-target-locks` to
+skip those destination locks. Avoid schema changes during an unlocked transfer
+and concurrent writes to destination rows being refreshed. PostgreSQL checks
+incoming values against the destination column definitions during COPY.
 
 ### Transactions and parallelism
 
@@ -508,8 +507,6 @@ reader transactions. All millisecond settings accept 0–2,147,483,647.
 CLI values below use their YAML equivalent and then the listed default when the
 CLI option is absent. Flags with `[=BOOL]` accept a bare flag for `true`.
 Use `--target-skip-delete=false`, for example, to explicitly disable a YAML setting.
-`--target-validate-layouts` requires a `true` or `false` value, for example
-`--target-validate-layouts false`.
 
 ### Configuration and connections
 
@@ -553,7 +550,6 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 | --- | --- | --- |
 | `--target-parallel-transfers N` | `target.transfer.workers` | `8`; positive worker count, capped by the source reader limit. |
 | `--target-commit-group-mib N` | `target.transfer.commit_group_mib` | `32`; positive copied-payload threshold in MiB per worker transaction. |
-| `--target-validate-layouts BOOL` | `target.transfer.validate_layouts` | `true`; compare source and destination layouts before transfer. |
 | `--no-target-locks[=BOOL]` | `target.transfer.no_locks` | `false`; skip job-wide destination table locks. |
 | `--target-skip-delete[=BOOL]` | `target.transfer.skip_delete` | `false`; append rows without a preceding DELETE. |
 | `--target-truncate[=BOOL]` | `target.transfer.truncate` | `false`; truncate and copy in one transaction per destination table. |

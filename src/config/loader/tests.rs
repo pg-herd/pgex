@@ -85,7 +85,6 @@ async fn loads_legacy_selection_and_delete_filters_and_preserves_explicit_settin
     );
     assert_eq!(settings.target.session.replica_role, Some(true));
     assert_eq!(settings.target.transfer.workers.unwrap().get(), 4);
-    assert_eq!(settings.target.transfer.validate_layouts, Some(false));
     assert_eq!(settings.target.transfer.no_locks, Some(true));
     assert_eq!(settings.target.transfer.truncate, Some(true));
     assert_eq!(
@@ -191,6 +190,10 @@ fn defers_missing_and_invalid_parameter_values_to_the_compiler() {
 fn rejects_unknown_fields_duplicate_keys_and_non_string_predicates() {
     for (yaml, expected) in [
         ("target: {transfer: {workerz: 4}}", "workerz"),
+        (
+            "target: {transfer: {validate_layouts: true}}",
+            "validate_layouts",
+        ),
         ("params: {id: '1', id: '2'}", "duplicate"),
         (
             "target: {delete_filters: {public.orders: true}}",

@@ -81,7 +81,6 @@ pub struct PostgresSessionSettings {
 pub struct PostgresTransferSettings {
     pub workers: NonZeroUsize,
     pub commit_group_mib: NonZeroU32,
-    pub validate_layouts: bool,
     pub no_locks: bool,
     pub skip_delete: bool,
     pub truncate: bool,
