@@ -1,5 +1,5 @@
 use crate::{
-    connection::{Connector, Row},
+    connection::{Connector, Row, Session},
     snapshot::export_snapshot,
 };
 
@@ -15,7 +15,8 @@ use tokio::net::unix::pipe::{Receiver, Sender};
 use super::{
     hash_partitions::prepare_hash_partition_copies,
     protocol::{
-        FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, Startup, read_frame, write_message,
+        FinishedPlan, PLANNER_REPLY_FD, PlanOutcome, PlannerReply, ReleaseSourceLocks, Startup,
+        read_frame, write_message,
     },
     timing::monotonic_ns,
 };
@@ -43,6 +44,39 @@ pub async fn run() -> Result<()> {
     }
     let mut replies = Sender::from_owned_fd(unsafe { OwnedFd::from_raw_fd(PLANNER_REPLY_FD) })?;
     let mut requests = Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
+    let (source, finished_plan) = match prepare_plan(&mut requests).await {
+        Ok(prepared) => prepared,
+        Err(error) => return send_error_reply(&mut replies, &error).await,
+    };
+    send_plan_reply(&mut replies, finished_plan).await?;
+
+    // Keep pg_dump's transaction open so its locks survive the plan handoff.
+    tokio::select! {
+        error = source.client().wait_for_disconnect() => {
+            return Err(error.context("Planner source connection lost while holding table locks"));
+        }
+        // EOF also releases the locks when the parent drops the lease or exits.
+        release = read_frame::<ReleaseSourceLocks>(&mut requests) => { release?; }
+    }
+    source.close().await;
+    Ok(())
+}
+
+async fn send_plan_reply(replies: &mut Sender, plan: FinishedPlan) -> Result<()> {
+    let reply = PlannerReply {
+        outcome: Some(PlanOutcome::Plan(Box::new(plan))),
+    };
+    write_message(replies, &reply).await
+}
+
+async fn send_error_reply(replies: &mut Sender, error: &anyhow::Error) -> Result<()> {
+    let reply = PlannerReply {
+        outcome: Some(PlanOutcome::Failure(format!("{error:#}"))),
+    };
+    write_message(replies, &reply).await
+}
+
+async fn prepare_plan(requests: &mut Receiver) -> Result<(Session, FinishedPlan)> {
     let Startup {
         profile,
         selected,
@@ -51,16 +85,13 @@ pub async fn run() -> Result<()> {
         idle_in_transaction_timeout_ms,
         lock_wait_timeout_ms,
         client_connection_check_interval_ms,
-    } = read_frame(&mut requests)
+    } = read_frame(requests)
         .await?
         .context("Missing planner startup frame")?;
     let profile = Profile::try_from(profile).context("Unknown planner profile")?;
     let startup_received = monotonic_ns();
     let connector = Connector::new(&conninfo, None, None).await?;
-    let source = connector
-        .connect()
-        .await
-        .unwrap_or_else(|error| report_failure(error));
+    let source = connector.connect().await?;
     let connected = monotonic_ns();
     let standby: bool = source
         .client()
@@ -103,14 +134,10 @@ pub async fn run() -> Result<()> {
     };
 
     drop(guard);
-    let snapshot_id = async {
-        if server_version >= 110000 {
-            prepare_hash_partition_copies(&source, &mut plan).await?;
-        }
-        export_snapshot(&source).await
+    if server_version >= 110000 {
+        prepare_hash_partition_copies(&source, &mut plan).await?;
     }
-    .await;
-    let snapshot_id = snapshot_id.unwrap_or_else(|error| report_failure(error));
+    let snapshot_id = export_snapshot(&source).await?;
     let selected_names: HashSet<_> = selected
         .iter()
         .map(|(schema, name)| (schema.as_bytes(), name.as_bytes()))
@@ -139,23 +166,5 @@ pub async fn run() -> Result<()> {
         actions_start: plan.actions_start,
         actions_ready,
     };
-    write_message(&mut replies, &finished_plan).await?;
-
-    // Keep pg_dump's transaction open so its locks survive the plan handoff.
-    tokio::select! {
-        error = source.client().wait_for_disconnect() => {
-            return Err(error.context("Planner source connection lost while holding table locks"));
-        }
-        // EOF also releases the locks when the parent drops the lease or exits.
-        release = read_frame::<ReleaseSourceLocks>(&mut requests) => { release?; }
-    }
-    source.close().await;
-    Ok(())
-}
-
-fn report_failure(error: anyhow::Error) -> ! {
-    // Report the error before the kernel closes the reply pipe. The
-    // parent reaps the planner as soon as it sees an incomplete reply.
-    eprintln!("{error:#}");
-    std::process::exit(1);
+    Ok((source, finished_plan))
 }

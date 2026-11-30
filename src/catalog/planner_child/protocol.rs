@@ -34,6 +34,20 @@ pub(super) struct SelectedTable {
 }
 
 #[derive(Message)]
+pub(super) struct PlannerReply {
+    #[prost(oneof = "PlanOutcome", tags = "1, 2")]
+    pub(super) outcome: Option<PlanOutcome>,
+}
+
+#[derive(prost::Oneof)]
+pub(super) enum PlanOutcome {
+    #[prost(message, tag = "1")]
+    Plan(Box<FinishedPlan>),
+    #[prost(string, tag = "2")]
+    Failure(String),
+}
+
+#[derive(Message)]
 pub(super) struct FinishedPlan {
     #[prost(message, required, tag = "1")]
     pub(super) actions: SchemaPlan,

@@ -4,8 +4,8 @@ use super::{
     lease::CloneSourceLease,
     plan::Planned,
     protocol::{
-        FinishedPlan, PLANNER_REPLY_FD, ReleaseSourceLocks, SelectedTable, Startup, read_frame,
-        write_message,
+        PLANNER_REPLY_FD, PlanOutcome, PlannerReply, ReleaseSourceLocks, SelectedTable, Startup,
+        read_frame, write_message,
     },
     timing::{PlannerTiming, monotonic_ns},
 };
@@ -102,11 +102,22 @@ impl PlannerChild {
         let diagnostics = tokio::spawn(read_diagnostics(
             planner_child.process.stderr.take().expect("piped stderr"),
         ));
-        let reply = read_frame(&mut planner_child.replies)
+        let reply = read_frame::<PlannerReply>(&mut planner_child.replies)
             .await
-            .and_then(|reply| reply.context("Incomplete planner frame header"));
-        let finished_plan: FinishedPlan = match reply {
-            Ok(plan) => plan,
+            .and_then(|reply| reply.context("Incomplete planner frame header"))
+            .and_then(|reply| reply.outcome.context("Missing planner reply outcome"));
+        let finished_plan = match reply {
+            Ok(PlanOutcome::Plan(plan)) => plan,
+            Ok(PlanOutcome::Failure(message)) => {
+                drop(planner_child.requests);
+                planner_child
+                    .process
+                    .wait()
+                    .await
+                    .with_context(|| format!("Reap planner child after failure: {message}"))?;
+                let _ = diagnostics.await;
+                return Err(anyhow::Error::msg(message));
+            }
             Err(error) => {
                 let _ = planner_child.process.kill().await;
                 let diagnostics = diagnostics.await??;

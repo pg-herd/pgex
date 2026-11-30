@@ -1,7 +1,38 @@
 use super::PostgresTestDatabase;
 use anyhow::Result;
-use pgex::catalog::planner_child::{PlannerChild, Profile};
+use pgex::{
+    catalog::planner_child::{PLANNER_CHILD_FLAG, PlannerChild, Profile},
+    connection::Connector,
+};
 use tokio::process::Command;
+
+#[tokio::test]
+async fn connection_failure_is_reported_through_the_reply_pipe() -> Result<()> {
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = Connector::new(&db.connection_string, Some(db.ca.path()), Some("")).await?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#"exec "$@" 2>/dev/null"#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_pgex"))
+        .arg(format!("--{PLANNER_CHILD_FLAG}"));
+
+    let error = PlannerChild::start_with_command(
+        command,
+        &connector,
+        Profile::Clone,
+        &[],
+        &Default::default(),
+        None,
+    )
+    .await
+    .err()
+    .expect("planner connected with no password");
+    assert!(
+        format!("{error:#}").contains("no password supplied"),
+        "{error:#}"
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn truncated_reply_is_rejected_and_child_is_reaped() -> Result<()> {
