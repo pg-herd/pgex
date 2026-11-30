@@ -10,12 +10,12 @@ use tokio::io::{self, AsyncWriteExt};
 use cli::{Cli, resolve_password};
 use job_runner::{JobRunner, SyncJob};
 use pgex::{
-    catalog::{CatalogReader, planner_child},
+    catalog::planner_child,
     config::{
         compiled::TableSelection, compiler::compile_config, loader, snapshot_mode::SnapshotMode,
     },
     connection::Connector,
-    snapshot::{SnapshotLease, SnapshotOptions, SourceReadMode},
+    snapshot::{SnapshotOptions, SourceReadMode},
     targets::{PostgresTarget, PostgresTargetOptions},
 };
 
@@ -47,7 +47,6 @@ async fn main() -> Result<()> {
         password.as_deref(),
     )
     .await?;
-    let catalog = CatalogReader::new(connector.clone());
     let target_password = resolve_password(
         config.target.connection.password,
         "PGEX_TARGET_PASSWORD",
@@ -82,7 +81,7 @@ async fn main() -> Result<()> {
         config.source.selection.filters,
         config.target.delete_filters,
     );
-    let runner = JobRunner::new(catalog, SnapshotLease::new(connector));
+    let runner = JobRunner::new(connector);
     runner
         .run(
             &job,

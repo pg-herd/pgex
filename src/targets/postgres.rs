@@ -99,7 +99,7 @@ impl Target for PostgresTarget {
             let source_sessions = readers.sessions();
             worker::run_workers(
                 worker_count,
-                readers.watch_exporter_disconnect(),
+                readers.watch_source_disconnect(),
                 |worker_id| {
                     let connector = self.connector.clone();
                     let source_sessions = Arc::clone(&source_sessions);

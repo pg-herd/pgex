@@ -19,7 +19,7 @@ use super::{
 
 pub(super) async fn run_workers<F>(
     worker_count: usize,
-    mut exporter_disconnected: watch::Receiver<()>,
+    mut source_disconnected: watch::Receiver<()>,
     mut run_worker: impl FnMut(usize) -> F,
 ) -> Result<()>
 where
@@ -52,7 +52,7 @@ where
 
     let result = tokio::select! {
         biased;
-        _ = exporter_disconnected.changed() => Err(anyhow!("Source coordinator session disconnected")),
+        _ = source_disconnected.changed() => Err(anyhow!("Source session disconnected")),
         result = async {
             while let Some(result) = results.recv().await {
                 result?;

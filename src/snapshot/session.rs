@@ -1,6 +1,6 @@
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{future::Future, num::NonZeroUsize, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tokio::sync::{Semaphore, watch};
 
 use crate::connection::{Connector, Session};
@@ -13,7 +13,7 @@ use super::{
 
 pub struct SnapshotReaders<'scope> {
     sessions: Arc<SnapshotReadSessions>,
-    exporter_disconnected: &'scope watch::Sender<()>,
+    source_disconnected: &'scope watch::Sender<()>,
 }
 
 pub(crate) struct SnapshotReadSessions {
@@ -26,12 +26,48 @@ pub(crate) struct SnapshotReadSessions {
     timeouts: SnapshotTimeouts,
 }
 
+/// Run work with source readers and stop their workers if the source is lost.
+pub async fn with_source_readers<T, E>(
+    source: &Connector,
+    key: Option<String>,
+    options: &SnapshotOptions,
+    source_lost: impl Future<Output = anyhow::Error>,
+    work: impl for<'scope> AsyncFnOnce(SnapshotReaders<'scope>) -> Result<T, E>,
+) -> Result<T, SnapshotScopeError<E>> {
+    validate_reader_connection_limit(options.reader_connection_limit)
+        .map_err(SnapshotScopeError::Setup)?;
+    let (source_disconnected, _) = watch::channel(());
+    let readers = SnapshotReaders::new(source.clone(), key, options, &source_disconnected);
+    let work = work(readers);
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        error = source_lost => {
+            // Let the transfer supervisor join workers while it holds the target locks.
+            if source_disconnected.send(()).is_ok() {
+                let _ = work.await;
+            }
+            Err(SnapshotScopeError::SourceLost(error))
+        }
+        result = &mut work => result.map_err(SnapshotScopeError::Work),
+    }
+}
+
+pub(super) fn validate_reader_connection_limit(limit: NonZeroUsize) -> Result<()> {
+    ensure!(
+        limit.get() <= Semaphore::MAX_PERMITS,
+        "Source reader connection limit exceeds {}",
+        Semaphore::MAX_PERMITS
+    );
+    Ok(())
+}
+
 impl<'scope> SnapshotReaders<'scope> {
-    pub(super) fn new(
+    fn new(
         source: Connector,
         key: Option<String>,
         options: &SnapshotOptions,
-        exporter_disconnected: &'scope watch::Sender<()>,
+        source_disconnected: &'scope watch::Sender<()>,
     ) -> Self {
         Self {
             sessions: Arc::new(SnapshotReadSessions {
@@ -43,7 +79,7 @@ impl<'scope> SnapshotReaders<'scope> {
                 row_security_off: options.row_security_off,
                 timeouts: options.reader_timeouts,
             }),
-            exporter_disconnected,
+            source_disconnected,
         }
     }
 
@@ -56,9 +92,9 @@ impl<'scope> SnapshotReaders<'scope> {
         Arc::clone(&self.sessions)
     }
 
-    /// The subscriber must stop its work and release its sessions when the exporter disconnects.
-    pub(crate) fn watch_exporter_disconnect(&self) -> watch::Receiver<()> {
-        self.exporter_disconnected.subscribe()
+    /// The subscriber must stop its work when the snapshot or source locks are lost.
+    pub(crate) fn watch_source_disconnect(&self) -> watch::Receiver<()> {
+        self.source_disconnected.subscribe()
     }
 
     /// Opens a source reader in the selected mode and runs the callback.

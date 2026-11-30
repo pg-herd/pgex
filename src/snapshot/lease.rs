@@ -1,16 +1,10 @@
 use std::num::NonZeroUsize;
 
-use anyhow::{Context, Result, ensure};
-use tokio::sync::{Semaphore, watch};
+use anyhow::{Context, Result};
 
-use crate::connection::{Connector, Session};
+use crate::connection::Session;
 
-use super::{
-    error::SnapshotScopeError,
-    export::export_snapshot,
-    session::SnapshotReaders,
-    transaction::{SnapshotTimeouts, SourceReadMode, begin_read_transaction},
-};
+use super::transaction::SnapshotTimeouts;
 
 pub const DEFAULT_CLIENT_CONNECTION_CHECK_INTERVAL_MS: u32 = 1_000;
 pub const DEFAULT_READER_CONNECTION_LIMIT: NonZeroUsize = NonZeroUsize::new(8).unwrap();
@@ -35,103 +29,43 @@ impl Default for SnapshotOptions {
     }
 }
 
+/// Holds the source transaction that keeps the snapshot available for COPY readers.
 pub struct SnapshotLease {
-    source: Connector,
+    exporter: Session,
+    snapshot_id: Option<String>,
 }
 
 impl SnapshotLease {
-    pub fn new(source: Connector) -> Self {
-        Self { source }
-    }
-
-    /// Keeps the source coordinator open while readers use the selected snapshot mode.
-    /// Stops the callback if the coordinator disconnects.
-    pub async fn with_snapshot<T, E>(
-        &self,
-        options: SnapshotOptions,
-        mode: SourceReadMode,
-        work: impl for<'scope> AsyncFnOnce(SnapshotReaders<'scope>) -> Result<T, E>,
-    ) -> Result<T, SnapshotScopeError<E>> {
-        validate_reader_connection_limit(options.reader_connection_limit)
-            .map_err(SnapshotScopeError::Setup)?;
-        let mut exporter = self
-            .source
-            .connect()
-            .await
-            .map_err(SnapshotScopeError::Setup)?;
-        let result = self.with_exporter(&mut exporter, options, mode, work).await;
-        exporter.close().await;
-        result
-    }
-
-    async fn with_exporter<T, E>(
-        &self,
-        exporter: &mut Session,
-        options: SnapshotOptions,
-        mode: SourceReadMode,
-        work: impl for<'scope> AsyncFnOnce(SnapshotReaders<'scope>) -> Result<T, E>,
-    ) -> Result<T, SnapshotScopeError<E>> {
-        begin_read_transaction(
+    pub(super) fn new(exporter: Session, snapshot_id: Option<String>) -> Self {
+        Self {
             exporter,
-            options.client_connection_check_interval_ms,
-            options.exporter_timeouts,
-            mode,
-        )
-        .await
-        .map_err(SnapshotScopeError::Setup)?;
-        let result = async {
-            let key = match mode {
-                SourceReadMode::SharedSnapshot => Some(
-                    export_snapshot(exporter)
-                        .await
-                        .map_err(SnapshotScopeError::Setup)?,
-                ),
-                SourceReadMode::ReadCommitted => None,
-            };
-            let (exporter_disconnected, _) = watch::channel(());
-            let readers =
-                SnapshotReaders::new(self.source.clone(), key, &options, &exporter_disconnected);
-            let work = work(readers);
-            tokio::pin!(work);
-            tokio::select! {
-                biased;
-                error = exporter.client().wait_for_disconnect() => {
-                    // Let the worker supervisor join its tasks while it still holds the target locks.
-                    if exporter_disconnected.send(()).is_ok() {
-                        let _ = work.await;
-                    }
-                    Err(SnapshotScopeError::ExporterLost(error))
-                }
-                result = &mut work => result.map_err(SnapshotScopeError::Work),
-            }
+            snapshot_id,
         }
-        .await;
+    }
 
-        if matches!(result, Err(SnapshotScopeError::ExporterLost(_))) {
-            return result;
-        }
+    pub fn snapshot_id(&self) -> Option<&str> {
+        self.snapshot_id.as_deref()
+    }
 
-        let Err(error) = exporter
+    pub async fn wait_for_source_loss(&self) -> anyhow::Error {
+        self.exporter
             .client()
-            .batch_execute("ROLLBACK")
+            .wait_for_disconnect()
             .await
-            .context("Roll back source coordinator transaction")
-        else {
-            return result;
-        };
+            .context("Source coordinator session disconnected")
+    }
 
-        Err(SnapshotScopeError::Rollback {
-            error,
-            prior_failure: result.err().map(Box::new),
-        })
+    pub async fn finish(self) -> Result<()> {
+        close_exporter(self.exporter).await
     }
 }
 
-fn validate_reader_connection_limit(limit: NonZeroUsize) -> Result<()> {
-    ensure!(
-        limit.get() <= Semaphore::MAX_PERMITS,
-        "Source reader connection limit exceeds {}",
-        Semaphore::MAX_PERMITS
-    );
-    Ok(())
+pub(super) async fn close_exporter(exporter: Session) -> Result<()> {
+    let rollback = exporter
+        .client()
+        .batch_execute("ROLLBACK")
+        .await
+        .context("Roll back source coordinator transaction");
+    exporter.close().await;
+    rollback
 }

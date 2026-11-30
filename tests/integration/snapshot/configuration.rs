@@ -178,7 +178,7 @@ async fn exporter_timeouts_release_its_session_while_work_is_pending() -> Result
                 .await
                 .context("Snapshot scope kept running after the exporter timeout")?;
             assert!(
-                matches!(&result, Err(SnapshotScopeError::ExporterLost(error))
+                matches!(&result, Err(SnapshotScopeError::SourceLost(error))
                     if error.downcast_ref::<pgex::connection::Error>()
                         .and_then(sql_state).as_deref()
                         .is_some_and(|code| code == expected_code)),

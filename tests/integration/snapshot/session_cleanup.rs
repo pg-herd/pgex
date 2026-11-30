@@ -9,12 +9,11 @@ use tokio::sync::oneshot;
 use pgex::{
     connection::Connector,
     snapshot::{
-        SnapshotLease, SnapshotOptions, SnapshotScopeError, SnapshotTimeouts,
-        SourceReadMode::SharedSnapshot,
+        SnapshotOptions, SnapshotScopeError, SnapshotTimeouts, SourceReadMode::SharedSnapshot,
     },
 };
 
-use super::{PostgresTestDatabase, with_snapshot_database};
+use super::{PostgresTestDatabase, SnapshotTestSource, with_snapshot_database};
 
 #[tokio::test]
 async fn closes_snapshot_sessions_after_success() -> Result<()> {
@@ -115,7 +114,7 @@ async fn closes_exporting_session_when_postgresql_rejects_snapshot_export() -> R
         Some(&database.password),
     )
     .await?;
-    let result = SnapshotLease::new(source)
+    let result = SnapshotTestSource(source)
         .with_snapshot(
             SnapshotOptions::default(),
             SharedSnapshot,
@@ -160,7 +159,7 @@ async fn exporter_disconnect_stops_the_snapshot_callback() -> Result<()> {
             .await;
 
         ensure!(
-            matches!(result, Err(SnapshotScopeError::ExporterLost(_))),
+            matches!(result, Err(SnapshotScopeError::SourceLost(_))),
             "expected loss of the exporter, got {result:?}"
         );
         assert_sessions_closed(observer).await
@@ -180,7 +179,7 @@ async fn exporter_timeout_closes_worker_sessions_and_rolls_back_destination_writ
              INSERT INTO public.exporter_loss_probe VALUES ('original')",
         )
         .await?;
-    let snapshots = SnapshotLease::new(connector.clone());
+    let snapshots = SnapshotTestSource(connector.clone());
     let (write_finished, mut write_ready) = oneshot::channel();
     let scope = snapshots.with_snapshot(
         SnapshotOptions {
@@ -221,7 +220,7 @@ async fn exporter_timeout_closes_worker_sessions_and_rolls_back_destination_writ
         .try_recv()
         .context("The worker did not complete the write before the timeout")?;
     assert!(
-        matches!(&result, Err(SnapshotScopeError::ExporterLost(error))
+        matches!(&result, Err(SnapshotScopeError::SourceLost(error))
         if error.downcast_ref::<pgex::connection::Error>().and_then(sql_state).as_deref()
             == Some("25P03")),
         "{result:?}"
