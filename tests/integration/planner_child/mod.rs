@@ -1,5 +1,6 @@
 mod archive;
 mod benchmark;
+mod copy_catalog_tests;
 mod layout_tests;
 mod locking_tests;
 mod protocol_tests;

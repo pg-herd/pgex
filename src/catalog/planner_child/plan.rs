@@ -14,6 +14,5 @@ pub struct Planned {
     /// Source backend holding the exported snapshot and table locks.
     pub backend_pid: i32,
     pub standby: bool,
-    #[allow(dead_code)] // Consumed by the sync COPY catalog.
     pub(super) selected: Vec<QualifiedTable>,
 }
