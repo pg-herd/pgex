@@ -1,7 +1,6 @@
 mod commit_group;
 mod predicate;
 mod transfer;
-mod truncate;
 mod worker;
 
 use std::{
@@ -36,11 +35,26 @@ pub struct PostgresTargetOptions {
     pub truncate: bool,
 }
 
-struct PostgresTable {
-    name: QualifiedTable,
-    columns: Vec<String>,
-    copy_filter: Option<Predicate>,
-    delete_filter: Option<Predicate>,
+pub struct PostgresTable {
+    pub name: QualifiedTable,
+    pub columns: Vec<String>,
+    pub copy_filter: Option<Predicate>,
+    pub delete_filter: Option<Predicate>,
+}
+
+pub enum CopyJob {
+    /// Read and refresh the named table including its descendants.
+    TableAndDescendants(PostgresTable),
+    /// Read and refresh only the named physical table.
+    Table(PostgresTable),
+}
+
+impl CopyJob {
+    fn table(&self) -> &PostgresTable {
+        match self {
+            Self::TableAndDescendants(table) | Self::Table(table) => table,
+        }
+    }
 }
 
 pub struct PostgresTarget {
@@ -59,15 +73,34 @@ impl PostgresTarget {
 
 impl Target for PostgresTarget {
     async fn sync_rows(&self, readers: &SnapshotReaders<'_>, plan: &SyncPlan<'_>) -> Result<()> {
-        let tables: Vec<_> = plan
+        let jobs = plan
             .tables
             .iter()
-            .map(|table| table.layout.name.clone())
+            .map(|table| {
+                CopyJob::TableAndDescendants(PostgresTable {
+                    name: table.layout.name.clone(),
+                    columns: table
+                        .layout
+                        .columns
+                        .iter()
+                        .filter(|column| !column.generated)
+                        .map(|column| column.name.clone())
+                        .collect(),
+                    copy_filter: table.copy_filter.cloned(),
+                    delete_filter: table.delete_filter.cloned(),
+                })
+            })
             .collect();
-        let uses_filters = plan
-            .tables
-            .iter()
-            .any(|table| table.copy_filter.is_some() || table.delete_filter.is_some());
+        self.copy_jobs(readers, jobs).await
+    }
+}
+
+impl PostgresTarget {
+    pub async fn copy_jobs(&self, readers: &SnapshotReaders<'_>, jobs: Vec<CopyJob>) -> Result<()> {
+        let uses_filters = jobs.iter().any(|job| {
+            let table = job.table();
+            table.copy_filter.is_some() || table.delete_filter.is_some()
+        });
         let parallel_transfers = self.options.workers;
         let reader_limit = readers.connection_limit();
         let transfer_limit = parallel_transfers.min(reader_limit);
@@ -80,22 +113,10 @@ impl Target for PostgresTarget {
             let _ = stderr.flush().await;
         }
 
+        let names: Vec<_> = jobs.iter().map(|job| job.table().name.clone()).collect();
         let transfer = async || {
-            let queue = Arc::new(WorkQueue::new(plan.tables.iter().map(|table| {
-                PostgresTable {
-                    name: table.layout.name.clone(),
-                    columns: table
-                        .layout
-                        .columns
-                        .iter()
-                        .filter(|column| !column.generated)
-                        .map(|column| column.name.clone())
-                        .collect(),
-                    copy_filter: table.copy_filter.cloned(),
-                    delete_filter: table.delete_filter.cloned(),
-                }
-            })));
-            let worker_count = transfer_limit.get().min(plan.tables.len());
+            let worker_count = transfer_limit.get().min(jobs.len());
+            let queue = Arc::new(WorkQueue::new(jobs));
             let source_sessions = readers.sessions();
             worker::run_workers(
                 worker_count,
@@ -125,7 +146,7 @@ impl Target for PostgresTarget {
             return transfer().await;
         }
 
-        with_locked_tables(&self.connector, &tables, async |_| transfer().await)
+        with_locked_tables(&self.connector, &names, async |_| transfer().await)
             .await
             .context("Run with destination tables locked")
     }

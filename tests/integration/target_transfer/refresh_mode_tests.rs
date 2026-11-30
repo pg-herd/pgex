@@ -58,14 +58,18 @@ async fn truncate_and_filtered_copy_commit_or_roll_back_together() -> Result<()>
     source_session
         .client()
         .batch_execute(
-            "CREATE TABLE public.items (id integer PRIMARY KEY);
+            "CREATE TABLE public.a_first (id integer);
+                        INSERT INTO public.a_first VALUES (1);
+                        CREATE TABLE public.items (id integer PRIMARY KEY);
                         INSERT INTO public.items VALUES (1), (2)",
         )
         .await?;
     let target_client = target_session.client();
     target_client
         .batch_execute(
-            "CREATE TABLE public.items (id integer PRIMARY KEY);
+            "CREATE TABLE public.a_first (id integer);
+                        INSERT INTO public.a_first VALUES (9);
+                        CREATE TABLE public.items (id integer PRIMARY KEY);
                         CREATE TABLE public.children (item_id integer REFERENCES public.items);
                         INSERT INTO public.items VALUES (9);
                         INSERT INTO public.children VALUES (9)",
@@ -79,7 +83,7 @@ async fn truncate_and_filtered_copy_commit_or_roll_back_together() -> Result<()>
         let mut command = sync_command(&source, &source.connection_string, &target);
         command.args([
             "--tables",
-            "public.items",
+            "public.a_first,public.items",
             "--where",
             "id = 1",
             "--target-truncate",
@@ -94,12 +98,14 @@ async fn truncate_and_filtered_copy_commit_or_roll_back_together() -> Result<()>
     );
     let row = target_client
         .query_one(
-            "SELECT ARRAY(SELECT id FROM public.items), (SELECT count(*) FROM public.children)",
+            "SELECT ARRAY(SELECT id FROM public.items), (SELECT count(*) FROM public.children),
+                    ARRAY(SELECT id FROM public.a_first)",
             &[],
         )
         .await?;
     assert_eq!(row.get::<Vec<i32>, _>(0), [1]);
     assert_eq!(row.get::<i64, _>(1), 0);
+    assert_eq!(row.get::<Vec<i32>, _>(2), [1]);
     let log = target.stderr().await?;
     let truncate = log
         .find(r#"statement: TRUNCATE "public"."items" CASCADE"#)
@@ -111,7 +117,8 @@ async fn truncate_and_filtered_copy_commit_or_roll_back_together() -> Result<()>
 
     target_client
         .batch_execute(
-            "UPDATE public.items SET id = 9;
+            "UPDATE public.a_first SET id = 9;
+                        UPDATE public.items SET id = 9;
                         INSERT INTO public.children VALUES (9);
                         ALTER TABLE public.items ADD CHECK (id > 8)",
         )
@@ -127,12 +134,25 @@ async fn truncate_and_filtered_copy_commit_or_roll_back_together() -> Result<()>
         assert!(error.contains("violates check constraint"), "{error}");
         let remaining = target_client
             .query_one(
-                "SELECT ARRAY(SELECT id FROM public.items), ARRAY(SELECT item_id FROM public.children)",
+                "SELECT ARRAY(SELECT id FROM public.items),
+                        ARRAY(SELECT item_id FROM public.children),
+                        ARRAY(SELECT id FROM public.a_first)",
                 &[],
             )
             .await?;
         assert_eq!(remaining.get::<Vec<i32>, _>(0), [9]);
         assert_eq!(remaining.get::<Vec<i32>, _>(1), [9]);
+        assert_eq!(remaining.get::<Vec<i32>, _>(2), [9]);
+        if replica_role {
+            let log = target.stderr().await?;
+            let set_role = "statement: SET LOCAL session_replication_role = replica";
+            let (_, grouped_refresh) = log.split_once(set_role).context("Expected replica role")?;
+            assert!(!grouped_refresh.contains(set_role), "{grouped_refresh}");
+            for table in ["a_first", "items"] {
+                let truncate = format!(r#"statement: TRUNCATE "public"."{table}" CASCADE"#);
+                assert!(grouped_refresh.contains(&truncate), "{grouped_refresh}");
+            }
+        }
     }
     Ok(())
 }

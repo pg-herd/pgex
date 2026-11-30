@@ -3,10 +3,9 @@ use anyhow::{Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 
 use crate::connection::Session;
-use crate::table::QualifiedTable;
 
 use super::{
-    PostgresTable,
+    CopyJob,
     predicate::{bind_value, copy_condition, where_clause},
 };
 
@@ -17,26 +16,39 @@ pub(super) struct TableWriteResult {
     pub(super) payload_bytes: u64,
 }
 
-pub(super) async fn lock_source_for_copy(source: &Session, table: &QualifiedTable) -> Result<()> {
+pub(super) fn only_keyword(job: &CopyJob) -> &'static str {
+    match job {
+        CopyJob::TableAndDescendants(_) => "",
+        CopyJob::Table(_) => "ONLY ",
+    }
+}
+
+pub(super) async fn lock_copy_source(source: &Session, job: &CopyJob) -> Result<()> {
+    let table = &job.table().name;
+    let only = only_keyword(job);
     let relation = source
         .client()
         .quote_qualified_identifier(table.schema(), table.table())
         .await?;
-    // Match COPY's SELECT FROM relation, including inheritance and partition children.
+    // COPY runs on a separate connection. If the planner holds a shared lock,
+    // queued DDL can block the reader while waiting for the planner to finish.
+    // NOWAIT breaks that dependency before we refresh the destination.
     source
         .client()
         .batch_execute(&format!(
-            "LOCK TABLE {relation} IN ACCESS SHARE MODE NOWAIT"
+            "LOCK TABLE {only}{relation} IN ACCESS SHARE MODE NOWAIT"
         ))
         .await
         .with_context(|| format!("Acquire source COPY lock on {relation} without waiting"))
 }
 
-pub(super) async fn copy_table(
+pub(super) async fn copy_job(
     source: &Session,
     destination: &Session,
-    table: &PostgresTable,
+    job: &CopyJob,
 ) -> Result<TableWriteResult> {
+    let table = job.table();
+    let only = only_keyword(job);
     let mut destination_guard = destination.client().connection().await?;
     let destination = destination_guard.get().await?;
     let mut source_guard = source.client().connection().await?;
@@ -64,7 +76,7 @@ pub(super) async fn copy_table(
         .transpose()?
         .map_or_else(String::new, |condition| where_clause(&condition));
     let copy_out = format!(
-        "COPY (SELECT {source_columns} FROM {source_relation}{copy_filter}) TO STDOUT (FORMAT TEXT)"
+        "COPY (SELECT {source_columns} FROM {only}{source_relation}{copy_filter}) TO STDOUT (FORMAT TEXT)"
     );
     let copy_columns = if target_columns.is_empty() {
         String::new()
@@ -75,12 +87,14 @@ pub(super) async fn copy_table(
     copy_rows(source, destination, &copy_out, &copy_in).await
 }
 
-pub(super) async fn delete_rows(destination: &Session, table: &PostgresTable) -> Result<()> {
+pub(super) async fn delete_rows(destination: &Session, job: &CopyJob) -> Result<()> {
+    let table = job.table();
     let relation = destination
         .client()
         .quote_qualified_identifier(table.name.schema(), table.name.table())
         .await?;
-    let mut sql = format!("DELETE FROM {relation}");
+    let only = only_keyword(job);
+    let mut sql = format!("DELETE FROM {only}{relation}");
     let mut binds = Vec::new();
     if let Some(predicate) = &table.delete_filter {
         sql.push_str(&where_clause(&predicate.sql));
@@ -99,6 +113,21 @@ pub(super) async fn delete_rows(destination: &Session, table: &PostgresTable) ->
     Ok(())
 }
 
+pub(super) async fn truncate_table(destination: &Session, job: &CopyJob) -> Result<()> {
+    let table = &job.table().name;
+    let relation = destination
+        .client()
+        .quote_qualified_identifier(table.schema(), table.table())
+        .await?;
+    let only = only_keyword(job);
+    destination
+        .client()
+        .batch_execute(&format!("TRUNCATE {only}{relation} CASCADE"))
+        .await
+        .with_context(|| format!("Truncate destination table {relation}"))?;
+    Ok(())
+}
+
 pub(super) async fn set_replica_role_if_enabled(
     destination: &Session,
     replica_role: bool,
@@ -108,7 +137,7 @@ pub(super) async fn set_replica_role_if_enabled(
             .client()
             .batch_execute("SET LOCAL session_replication_role = replica")
             .await
-            .context("Set destination replication role for the COPY transaction")?;
+            .context("Set destination replication role for the commit group")?;
     }
     Ok(())
 }

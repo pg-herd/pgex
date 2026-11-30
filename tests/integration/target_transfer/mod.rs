@@ -1,4 +1,5 @@
 mod copy_cleanup_tests;
+mod copy_job_tests;
 mod refresh_mode_tests;
 mod row_filter_tests;
 mod source_lock_tests;

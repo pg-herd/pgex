@@ -12,10 +12,7 @@ use tokio::{
 
 use crate::{connection::Connector, snapshot::SnapshotReadSessions, work_queue::WorkQueue};
 
-use super::{
-    PostgresTable, PostgresTargetOptions, commit_group::transfer_groups,
-    truncate::truncate_and_copy_tables,
-};
+use super::{CopyJob, PostgresTargetOptions, commit_group::transfer_groups};
 
 pub(super) async fn run_workers<F>(
     worker_count: usize,
@@ -102,7 +99,7 @@ impl Drop for WorkerThreads {
 pub(super) async fn run_worker(
     connector: &Connector,
     readers: &SnapshotReadSessions,
-    queue: &WorkQueue<PostgresTable>,
+    queue: &WorkQueue<CopyJob>,
     uses_filters: bool,
     options: &PostgresTargetOptions,
 ) -> Result<()> {
@@ -158,12 +155,7 @@ pub(super) async fn run_worker(
                             .await
                             .context("Set row_security to off for destination worker")?;
                     }
-                    if options.truncate {
-                        truncate_and_copy_tables(source, destination, queue, options.replica_role)
-                            .await
-                    } else {
-                        transfer_groups(source, destination, queue, options).await
-                    }
+                    transfer_groups(source, destination, queue, options).await
                 })
                 .await
                 .context("Run transfers on destination session")
