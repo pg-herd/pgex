@@ -113,6 +113,23 @@ impl PostgresTarget {
             let _ = stderr.flush().await;
         }
 
+        if self.options.truncate && !jobs.is_empty() {
+            self.connector
+                .with_connection(async |destination| {
+                    destination
+                        .with_transaction(async |destination| {
+                            transfer::set_replica_role_if_enabled(
+                                destination,
+                                self.options.replica_role,
+                            )
+                            .await?;
+                            transfer::truncate_tables(destination, &jobs).await
+                        })
+                        .await
+                })
+                .await?;
+        }
+
         let names: Vec<_> = jobs.iter().map(|job| job.table().name.clone()).collect();
         let transfer = async || {
             let worker_count = transfer_limit.get().min(jobs.len());

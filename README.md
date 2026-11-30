@@ -471,20 +471,20 @@ unfinished destination transactions.
 destination rows. Inserts still obey constraints, so duplicate keys can fail the
 transaction. This is an append operation, not an upsert.
 
-`--target-truncate` runs `TRUNCATE ... CASCADE` before each table is copied. It
-requires TRUNCATE privileges and skips the job-wide destination locks. Each worker
-holds the truncate's exclusive lock until the commit group ends.
-If COPY fails, PostgreSQL rolls back the group's truncates, cascades, and copies.
+`--target-truncate` truncates the selected destination tables in one statement
+and commits before COPY workers start. If a foreign key requires a referencing
+table outside that truncate set, PostgreSQL rejects the statement and leaves
+the destination rows intact, including in replica mode.
 
 **Truncate removes all destination rows, even with a source WHERE condition.**
-CASCADE can also empty referencing tables outside the selection or tables already
-copied by another worker. Use distinct source and destination tables for this mode.
+If COPY later fails, the truncate and any committed COPY groups remain applied.
+Use distinct source and destination tables for this mode.
 
 ### Triggers, row security, and timeouts
 
 Destination triggers and foreign-key checks run normally. `--target-replica-role`
-uses PostgreSQL replica trigger behavior for the entire destination commit group,
-including TRUNCATE. It skips ordinary triggers and their foreign-key checks.
+uses PostgreSQL replica trigger behavior for destination commit groups and the
+initial TRUNCATE transaction. It skips ordinary triggers and their foreign-key checks.
 It requires permission to set
 `session_replication_role`.
 
@@ -553,7 +553,7 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 | `--target-commit-group-mib N` | `target.transfer.commit_group_mib` | `32`; positive copied-payload threshold in MiB per worker transaction. |
 | `--no-target-locks[=BOOL]` | `target.transfer.no_locks` | `false`; skip job-wide destination table locks. |
 | `--target-skip-delete[=BOOL]` | `target.transfer.skip_delete` | `false`; append rows without a preceding DELETE. |
-| `--target-truncate[=BOOL]` | `target.transfer.truncate` | `false`; truncate and copy tables inside the destination commit group. |
+| `--target-truncate[=BOOL]` | `target.transfer.truncate` | `false`; truncate the selected destination tables together before COPY. |
 | `--target-replica-role[=BOOL]` | `target.session.replica_role` | `false`; use replica trigger behavior throughout each destination commit group. |
 | `--target-row-security-off[=BOOL]` | `target.session.row_security_off` | `false`; fail statements subject to row security. |
 

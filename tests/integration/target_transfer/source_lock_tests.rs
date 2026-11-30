@@ -4,7 +4,7 @@ use pgex::connection::{Client, Row};
 use std::{process::Stdio, time::Duration};
 
 #[tokio::test]
-async fn queued_source_ddl_fails_copy_before_destination_changes() -> Result<()> {
+async fn queued_source_ddl_fails_copy_and_leaves_only_committed_refreshes() -> Result<()> {
     let (source, target) =
         tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
     let connector = source.connector().await?;
@@ -62,12 +62,12 @@ async fn queued_source_ddl_fails_copy_before_destination_changes() -> Result<()>
         );
         gate.client().batch_execute("ROLLBACK").await?;
         tokio::time::timeout(Duration::from_secs(5), alteration).await???;
-        let id: i32 = target_session
+        let ids: Vec<i32> = target_session
             .client()
-            .query_one("SELECT id FROM public.items", &[])
+            .query_one("SELECT ARRAY(TABLE public.items)", &[])
             .await?
             .try_get(0)?;
-        assert_eq!(id, -1);
+        assert_eq!(ids, if truncate { vec![] } else { vec![-1] });
 
         let retry = command.output().await?;
         assert!(

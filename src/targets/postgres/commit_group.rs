@@ -4,9 +4,7 @@ use crate::{connection::Session, work_queue::WorkQueue};
 
 use super::{
     CopyJob, PostgresTargetOptions,
-    transfer::{
-        copy_job, delete_rows, lock_copy_source, set_replica_role_if_enabled, truncate_table,
-    },
+    transfer::{copy_job, delete_rows, lock_copy_source, set_replica_role_if_enabled},
 };
 
 enum GroupEnd {
@@ -47,9 +45,7 @@ async fn transfer_group(
     loop {
         let write = async {
             lock_copy_source(source, &job).await?;
-            if options.truncate {
-                truncate_table(destination, &job).await?;
-            } else if !options.skip_delete {
+            if !options.truncate && !options.skip_delete {
                 delete_rows(destination, &job).await?;
             }
             copy_job(source, destination, &job).await

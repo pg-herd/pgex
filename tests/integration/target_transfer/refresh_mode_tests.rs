@@ -50,110 +50,89 @@ async fn skip_delete_preserves_destination_rows_and_inserts_selected_rows() -> R
 }
 
 #[tokio::test]
-async fn truncate_and_filtered_copy_commit_or_roll_back_together() -> Result<()> {
+async fn truncates_the_complete_selection_once_before_copy() -> Result<()> {
     let (source, mut target) =
         tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
     let source_session = source.connector().await?.connect().await?;
     let target_session = target.connector().await?.connect().await?;
-    source_session
-        .client()
-        .batch_execute(
-            "CREATE TABLE public.a_first (id integer);
-                        INSERT INTO public.a_first VALUES (1);
-                        CREATE TABLE public.items (id integer PRIMARY KEY);
-                        INSERT INTO public.items VALUES (1), (2)",
-        )
+    let schema = "CREATE TABLE public.a_first (id integer);
+                  CREATE TABLE public.items (id integer PRIMARY KEY);
+                  CREATE TABLE public.children (id integer REFERENCES public.items)";
+    let src = source_session.client();
+    let dst = target_session.client();
+    for (db, value) in [(src, 1), (dst, 9)] {
+        db.batch_execute(schema).await?;
+        db.batch_execute(&format!(
+            "INSERT INTO public.a_first VALUES ({value});
+             INSERT INTO public.items VALUES ({value});
+             INSERT INTO public.children VALUES ({value})",
+        ))
         .await?;
-    let target_client = target_session.client();
-    target_client
-        .batch_execute(
-            "CREATE TABLE public.a_first (id integer);
-                        INSERT INTO public.a_first VALUES (9);
-                        CREATE TABLE public.items (id integer PRIMARY KEY);
-                        CREATE TABLE public.children (item_id integer REFERENCES public.items);
-                        INSERT INTO public.items VALUES (9);
-                        INSERT INTO public.children VALUES (9)",
-        )
-        .await?;
+    }
 
     target
         .connection_string
         .push_str("?options=-c%20log_statement%3Dall");
-    let run = || {
+    let run = |tables| {
         let mut command = sync_command(&source, &source.connection_string, &target);
         command.args([
             "--tables",
-            "public.a_first,public.items",
-            "--where",
-            "id = 1",
+            tables,
             "--target-truncate",
+            "--target-replica-role",
         ]);
         command
     };
-    let result = run().output().await?;
+    let read_rows = async || {
+        dst.query_one(
+            "SELECT ARRAY(TABLE public.a_first), ARRAY(TABLE public.items), ARRAY(TABLE public.children)",
+            &[],
+        )
+        .await
+    };
+
+    let failed = run("public.a_first,public.items").output().await?;
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{error}");
+    assert!(
+        error.contains("cannot truncate a table referenced in a foreign key constraint"),
+        "{error}"
+    );
+    let row = read_rows().await?;
+    for column in 0..3 {
+        assert_eq!(row.get::<Vec<i32>, _>(column), [9]);
+    }
+    let before = target.stderr().await?;
+    assert!(!before.contains("statement: COPY "), "{before}");
+
+    let result = run("public.a_first,public.children,public.items")
+        .output()
+        .await?;
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let row = target_client
-        .query_one(
-            "SELECT ARRAY(SELECT id FROM public.items), (SELECT count(*) FROM public.children),
-                    ARRAY(SELECT id FROM public.a_first)",
-            &[],
-        )
-        .await?;
-    assert_eq!(row.get::<Vec<i32>, _>(0), [1]);
-    assert_eq!(row.get::<i64, _>(1), 0);
-    assert_eq!(row.get::<Vec<i32>, _>(2), [1]);
-    let log = target.stderr().await?;
-    let truncate = log
-        .find(r#"statement: TRUNCATE "public"."items" CASCADE"#)
-        .context("Expected simple-query TRUNCATE")?;
-    assert!(
-        log[truncate..].contains(r#"statement: COPY "public"."items""#),
-        "{log}"
-    );
-
-    target_client
-        .batch_execute(
-            "UPDATE public.a_first SET id = 9;
-                        UPDATE public.items SET id = 9;
-                        INSERT INTO public.children VALUES (9);
-                        ALTER TABLE public.items ADD CHECK (id > 8)",
-        )
-        .await?;
-    for replica_role in [false, true] {
-        let mut command = run();
-        if replica_role {
-            command.arg("--target-replica-role");
-        }
-        let result = command.output().await?;
-        assert!(!result.status.success());
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(error.contains("violates check constraint"), "{error}");
-        let remaining = target_client
-            .query_one(
-                "SELECT ARRAY(SELECT id FROM public.items),
-                        ARRAY(SELECT item_id FROM public.children),
-                        ARRAY(SELECT id FROM public.a_first)",
-                &[],
-            )
-            .await?;
-        assert_eq!(remaining.get::<Vec<i32>, _>(0), [9]);
-        assert_eq!(remaining.get::<Vec<i32>, _>(1), [9]);
-        assert_eq!(remaining.get::<Vec<i32>, _>(2), [9]);
-        if replica_role {
-            let log = target.stderr().await?;
-            let set_role = "statement: SET LOCAL session_replication_role = replica";
-            let (_, grouped_refresh) = log.split_once(set_role).context("Expected replica role")?;
-            assert!(!grouped_refresh.contains(set_role), "{grouped_refresh}");
-            for table in ["a_first", "items"] {
-                let truncate = format!(r#"statement: TRUNCATE "public"."{table}" CASCADE"#);
-                assert!(grouped_refresh.contains(&truncate), "{grouped_refresh}");
-            }
-        }
+    let row = read_rows().await?;
+    for column in 0..3 {
+        assert_eq!(row.get::<Vec<i32>, _>(column), [1]);
     }
+    let log = target.stderr().await?;
+    let refresh = log
+        .strip_prefix(&before)
+        .context("Expected the earlier destination log")?;
+    assert_eq!(
+        refresh.matches("statement: TRUNCATE ").count(),
+        1,
+        "{refresh}"
+    );
+    let truncate = refresh
+        .find(r#"statement: TRUNCATE "public"."a_first", "public"."children", "public"."items""#)
+        .context("Expected one TRUNCATE naming all selected tables")?;
+    let copy = refresh
+        .find("statement: COPY ")
+        .context("Expected COPY after TRUNCATE")?;
+    assert!(truncate < copy, "{refresh}");
     Ok(())
 }
 

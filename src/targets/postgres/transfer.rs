@@ -113,18 +113,25 @@ pub(super) async fn delete_rows(destination: &Session, job: &CopyJob) -> Result<
     Ok(())
 }
 
-pub(super) async fn truncate_table(destination: &Session, job: &CopyJob) -> Result<()> {
-    let table = &job.table().name;
-    let relation = destination
-        .client()
-        .quote_qualified_identifier(table.schema(), table.table())
-        .await?;
-    let only = only_keyword(job);
+pub(super) async fn truncate_tables(destination: &Session, jobs: &[CopyJob]) -> Result<()> {
+    let relations = {
+        let mut guard = destination.client().connection().await?;
+        let connection = guard.get().await?;
+        jobs.iter()
+            .map(|job| {
+                let table = &job.table().name;
+                let relation =
+                    connection.quote_qualified_identifier(table.schema(), table.table())?;
+                Ok(format!("{}{relation}", only_keyword(job)))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join(", ")
+    };
     destination
         .client()
-        .batch_execute(&format!("TRUNCATE {only}{relation} CASCADE"))
+        .batch_execute(&format!("TRUNCATE {relations}"))
         .await
-        .with_context(|| format!("Truncate destination table {relation}"))?;
+        .context("Truncate selected destination tables before COPY")?;
     Ok(())
 }
 
@@ -137,7 +144,7 @@ pub(super) async fn set_replica_role_if_enabled(
             .client()
             .batch_execute("SET LOCAL session_replication_role = replica")
             .await
-            .context("Set destination replication role for the commit group")?;
+            .context("Set replication role for the destination transaction")?;
     }
     Ok(())
 }
