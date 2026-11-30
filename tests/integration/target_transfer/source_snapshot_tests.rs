@@ -68,6 +68,15 @@ async fn uses_shared_snapshot_by_default_and_applies_explicit_snapshot_modes() -
 
 #[tokio::test]
 async fn exporter_timeout_during_copy_closes_workers_and_restores_destination_rows() -> Result<()> {
+    verify_source_loss_during_copy(false).await
+}
+
+#[tokio::test]
+async fn losing_planner_locks_during_copy_rolls_back_and_closes_workers() -> Result<()> {
+    verify_source_loss_during_copy(true).await
+}
+
+async fn verify_source_loss_during_copy(terminate_planner: bool) -> Result<()> {
     let (source, target) =
         tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
     let source_session = source.connector().await?.connect().await?;
@@ -122,7 +131,7 @@ async fn exporter_timeout_during_copy_closes_workers_and_restores_destination_ro
             "--tables",
             "public.events",
             "--source-exporter-idle-in-transaction-timeout-ms",
-            "4000",
+            if terminate_planner { "0" } else { "4000" },
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -150,6 +159,19 @@ async fn exporter_timeout_during_copy_closes_workers_and_restores_destination_ro
         source_copy_is_paused,
         "Expected source COPY to still be running"
     );
+    let planner_holds_lock: bool = source_observer
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                 WHERE l.relation = 'public.events'::regclass
+                   AND l.mode = 'AccessShareLock' AND l.granted
+                   AND a.state = 'idle in transaction'
+             )",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    assert!(planner_holds_lock, "Planner released the lock during COPY");
     let original_row = target_observer
         .query_one(
             "SELECT id FROM public.events WHERE company_id = 1 FOR UPDATE NOWAIT",
@@ -161,16 +183,30 @@ async fn exporter_timeout_during_copy_closes_workers_and_restores_destination_ro
         "Expected the original row to be locked by the worker's DELETE, got {original_row:?}"
     );
 
+    if terminate_planner {
+        let terminated = source_observer.query_one(
+            "SELECT pg_terminate_backend(a.pid) FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+             WHERE l.relation='public.events'::regclass AND l.mode='AccessShareLock' AND l.granted
+             AND a.state='idle in transaction'", &[]).await?;
+        assert!(terminated.get::<bool, _>(0));
+    }
     let output = tokio::time::timeout(Duration::from_secs(8), done)
         .await
         .context("pgex kept running after the exporter timeout")??;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(
-        stderr.contains("Source coordinator session disconnected")
-            && stderr.contains("idle-in-transaction timeout"),
-        "{stderr}"
-    );
+    if terminate_planner {
+        assert!(
+            stderr.contains("Source planner lost its table locks"),
+            "{stderr}"
+        );
+    } else {
+        assert!(
+            stderr.contains("Source planner lost its table locks")
+                && stderr.contains("idle-in-transaction timeout"),
+            "{stderr}"
+        );
+    }
 
     tokio::try_join!(
         wait_for_sync_sessions_to_close(source_observer),

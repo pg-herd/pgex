@@ -13,7 +13,7 @@ use tokio::io::{self, AsyncWriteExt};
 
 use crate::{
     connection::Connector,
-    plan::planner::SyncPlan,
+    plan::planner::{SyncPlan, SyncTable},
     predicate::Predicate,
     snapshot::SnapshotReaders,
     table::{QualifiedTable, with_locked_tables},
@@ -47,12 +47,50 @@ pub enum CopyJob {
     TableAndDescendants(PostgresTable),
     /// Read and refresh only the named physical table.
     Table(PostgresTable),
+    /// Read individual leaves and write their rows through one destination root.
+    CopyThroughRoot {
+        destination: QualifiedTable,
+        sources: Vec<PostgresTable>,
+        delete_filter: Option<Predicate>,
+    },
 }
 
 impl CopyJob {
-    fn table(&self) -> &PostgresTable {
+    fn sources(&self) -> &[PostgresTable] {
         match self {
-            Self::TableAndDescendants(table) | Self::Table(table) => table,
+            Self::TableAndDescendants(table) | Self::Table(table) => std::slice::from_ref(table),
+            Self::CopyThroughRoot { sources, .. } => sources,
+        }
+    }
+
+    fn destination(&self) -> &QualifiedTable {
+        match self {
+            Self::TableAndDescendants(table) | Self::Table(table) => &table.name,
+            Self::CopyThroughRoot { destination, .. } => destination,
+        }
+    }
+
+    fn delete_filter(&self) -> Option<&Predicate> {
+        match self {
+            Self::TableAndDescendants(table) | Self::Table(table) => table.delete_filter.as_ref(),
+            Self::CopyThroughRoot { delete_filter, .. } => delete_filter.as_ref(),
+        }
+    }
+}
+
+impl From<&SyncTable<'_>> for PostgresTable {
+    fn from(table: &SyncTable<'_>) -> Self {
+        Self {
+            name: table.layout.name.clone(),
+            columns: table
+                .layout
+                .columns
+                .iter()
+                .filter(|column| !column.generated)
+                .map(|column| column.name.clone())
+                .collect(),
+            copy_filter: table.copy_filter.cloned(),
+            delete_filter: table.delete_filter.cloned(),
         }
     }
 }
@@ -73,24 +111,25 @@ impl PostgresTarget {
 
 impl Target for PostgresTarget {
     async fn sync_rows(&self, readers: &SnapshotReaders<'_>, plan: &SyncPlan<'_>) -> Result<()> {
-        let jobs = plan
+        let mut jobs: Vec<_> = plan
             .tables
             .iter()
             .map(|table| {
-                CopyJob::TableAndDescendants(PostgresTable {
-                    name: table.layout.name.clone(),
-                    columns: table
-                        .layout
-                        .columns
-                        .iter()
-                        .filter(|column| !column.generated)
-                        .map(|column| column.name.clone())
-                        .collect(),
-                    copy_filter: table.copy_filter.cloned(),
-                    delete_filter: table.delete_filter.cloned(),
-                })
+                let copy = PostgresTable::from(table);
+                if table.include_descendants {
+                    CopyJob::TableAndDescendants(copy)
+                } else {
+                    CopyJob::Table(copy)
+                }
             })
             .collect();
+        for hash in &plan.hash_copies {
+            jobs.push(CopyJob::CopyThroughRoot {
+                destination: hash.destination.clone(),
+                sources: hash.sources.iter().map(PostgresTable::from).collect(),
+                delete_filter: hash.delete_filter.cloned(),
+            });
+        }
         self.copy_jobs(readers, jobs).await
     }
 }
@@ -98,8 +137,11 @@ impl Target for PostgresTarget {
 impl PostgresTarget {
     pub async fn copy_jobs(&self, readers: &SnapshotReaders<'_>, jobs: Vec<CopyJob>) -> Result<()> {
         let uses_filters = jobs.iter().any(|job| {
-            let table = job.table();
-            table.copy_filter.is_some() || table.delete_filter.is_some()
+            job.delete_filter().is_some()
+                || job
+                    .sources()
+                    .iter()
+                    .any(|source| source.copy_filter.is_some())
         });
         let parallel_transfers = self.options.workers;
         let reader_limit = readers.connection_limit();
@@ -130,7 +172,7 @@ impl PostgresTarget {
                 .await?;
         }
 
-        let names: Vec<_> = jobs.iter().map(|job| job.table().name.clone()).collect();
+        let names: Vec<_> = jobs.iter().map(|job| job.destination().clone()).collect();
         let transfer = async || {
             let worker_count = transfer_limit.get().min(jobs.len());
             let queue = Arc::new(WorkQueue::new(jobs));

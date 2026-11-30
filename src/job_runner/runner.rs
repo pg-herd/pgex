@@ -1,28 +1,22 @@
 use anyhow::Result;
 
 use pgex::{
-    catalog::CatalogReader,
+    catalog::planner_child::{PlannerChild, Profile},
     connection::Connector,
-    snapshot::{
-        SnapshotOptions, SnapshotScopeError, SourceReadMode, start_source_snapshot,
-        with_source_readers,
-    },
+    plan::copy_selection::select_tables_for_sync,
+    snapshot::{SnapshotOptions, SnapshotScopeError, SourceReadMode, with_source_readers},
     table::QualifiedTable,
 };
 
 use super::Job;
 
 pub(crate) struct JobRunner {
-    catalog: CatalogReader,
     source: Connector,
 }
 
 impl JobRunner {
     pub(crate) fn new(source: Connector) -> Self {
-        Self {
-            catalog: CatalogReader::new(source.clone()),
-            source,
-        }
+        Self { source }
     }
 
     pub(crate) async fn run(
@@ -32,35 +26,45 @@ impl JobRunner {
         options: SnapshotOptions,
         read_mode: SourceReadMode,
     ) -> Result<()> {
-        let tables = self.table_list(selected).await?;
-        let source_lease =
-            start_source_snapshot::<anyhow::Error>(&self.source, &options, read_mode).await?;
+        let (mut source_lease, planned) =
+            PlannerChild::start(&self.source, Profile::TablesOnly, selected, &options, None)
+                .await?;
+        let catalog = match planned
+            .validate_selected_tables(selected)
+            .and_then(|()| select_tables_for_sync(&planned, selected))
+        {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                return Err(attach_release_error(error, source_lease.finish().await));
+            }
+        };
+        let snapshot = matches!(read_mode, SourceReadMode::SharedSnapshot)
+            .then(|| source_lease.snapshot_id().to_owned());
         let result = with_source_readers(
             &self.source,
-            source_lease.snapshot_id().map(str::to_owned),
+            snapshot,
             &options,
             source_lease.wait_for_source_loss(),
-            async |readers| {
-                let source_layouts = readers
-                    .with_reader(async |session| {
-                        self.catalog.read_tables_on(session, &tables).await
-                    })
-                    .await?;
-                job.run(&source_layouts, &readers).await
-            },
+            async |readers| job.run(&catalog, &readers).await,
         )
         .await;
         if matches!(&result, Err(SnapshotScopeError::SourceLost(_))) {
+            // The source-loss wait already reaped the child.
             return result.map_err(Into::into);
         }
-        SnapshotScopeError::after_rollback(result, source_lease.finish().await)?;
-        Ok(())
-    }
-
-    async fn table_list(&self, supplied: &[QualifiedTable]) -> Result<Vec<QualifiedTable>> {
-        if supplied.is_empty() {
-            return self.catalog.list_tables().await;
+        let released = source_lease.finish().await;
+        match result {
+            Ok(()) => released,
+            Err(error) => Err(attach_release_error(error.into(), released)),
         }
-        Ok(supplied.to_vec())
+    }
+}
+
+fn attach_release_error(error: anyhow::Error, released: Result<()>) -> anyhow::Error {
+    match released {
+        Ok(()) => error,
+        Err(release_error) => error.context(format!(
+            "Releasing planner child also failed: {release_error:#}"
+        )),
     }
 }

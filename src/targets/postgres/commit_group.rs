@@ -51,7 +51,7 @@ async fn transfer_group(
             copy_job(source, destination, &job).await
         }
         .await
-        .with_context(|| format!("Transfer table {}", job.table().name))?;
+        .with_context(|| format!("Transfer table {}", job.destination()))?;
         accumulated_bytes = accumulated_bytes.saturating_add(write.payload_bytes);
         if accumulated_bytes >= limit_bytes {
             return Ok(GroupEnd::LimitReached);

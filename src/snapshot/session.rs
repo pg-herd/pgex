@@ -6,8 +6,8 @@ use tokio::sync::{Semaphore, watch};
 use crate::connection::{Connector, Session};
 
 use super::{
+    SnapshotOptions,
     error::SnapshotScopeError,
-    lease::SnapshotOptions,
     transaction::{SnapshotTimeouts, SourceReadMode, begin_read_transaction},
 };
 

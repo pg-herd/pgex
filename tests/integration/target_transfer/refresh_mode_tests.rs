@@ -127,7 +127,7 @@ async fn truncates_the_complete_selection_once_before_copy() -> Result<()> {
         "{refresh}"
     );
     let truncate = refresh
-        .find(r#"statement: TRUNCATE "public"."a_first", "public"."children", "public"."items""#)
+        .find(r#"statement: TRUNCATE ONLY "public"."a_first", ONLY "public"."children", ONLY "public"."items""#)
         .context("Expected one TRUNCATE naming all selected tables")?;
     let copy = refresh
         .find("statement: COPY ")
@@ -192,5 +192,175 @@ async fn syncs_quoted_catalog_names_with_literal_filters_and_truncate() -> Resul
     }
     source_session.close().await;
     target_session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Result<()> {
+    let (source, mut target) =
+        tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
+    let source_session = source.connector().await?.connect().await?;
+    let target_session = target.connector().await?.connect().await?;
+    let src = source_session.client();
+    let dst = target_session.client();
+
+    for (db, first_remainder) in [(src, 0), (dst, 1)] {
+        db.batch_execute(&format!(
+            "CREATE TABLE orders (id integer, color text) PARTITION BY HASH (id);
+             CREATE TABLE january PARTITION OF orders FOR VALUES WITH (MODULUS 2, REMAINDER {first_remainder}) PARTITION BY RANGE (id);
+             CREATE TABLE january_rows PARTITION OF january DEFAULT;
+             CREATE TABLE february PARTITION OF orders FOR VALUES WITH (MODULUS 2, REMAINDER {})",
+            1 - first_remainder,
+        ))
+        .await?;
+    }
+    src.batch_execute(
+        "INSERT INTO orders
+         SELECT id, color
+         FROM (SELECT min(i) AS id FROM generate_series(1, 32) i
+               GROUP BY satisfies_hash_partition('orders'::regclass, 2, 0, i)) keys
+         CROSS JOIN (VALUES ('blue'), ('red'), ('green')) colors(color)",
+    )
+    .await?;
+    dst.batch_execute(
+        "INSERT INTO orders VALUES (1, 'stale'), (2, 'keep'), (90, 'blue'), (91, 'red')",
+    )
+    .await?;
+
+    target
+        .connection_string
+        .push_str("?options=-c%20log_statement%3Dall");
+    let config = tempfile::NamedTempFile::new()?;
+    let rules = |root_delete: &str| {
+        format!(
+            "copy_rules:
+  where: \"color = 'green'\"
+  tables:
+    - public.orders:
+        where: \"color = 'red'\"{root_delete}
+    - public.january_rows:
+        where: \"color = 'blue'\"
+"
+        )
+    };
+    let run = || {
+        let mut command = sync_command(&source, &source.connection_string, &target);
+        command.arg("--config").arg(config.path());
+        command
+    };
+    let rows = async || -> Result<Vec<String>> {
+        Ok(dst.query_one(
+            "SELECT ARRAY(SELECT tableoid::regclass::text || ':' || color FROM orders ORDER BY color)",
+            &[],
+        ).await?.try_get(0)?)
+    };
+
+    let before = rows().await?;
+    tokio::fs::write(
+        config.path(),
+        rules("") + "        target:\n          delete_where: \"color = 'blue'\"\n",
+    )
+    .await?;
+    for tables in [None, Some("public.january_rows")] {
+        let mut command = run();
+        if let Some(tables) = tables {
+            command.args(["--tables", tables]);
+        }
+        let output = command.output().await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(
+                "Destination delete_where is not supported for hash partition \"public\".\"january_rows\""
+            ) && error.contains("partition root \"public\".\"orders\""),
+            "{error}"
+        );
+        assert_eq!(rows().await?, before);
+    }
+
+    tokio::fs::write(config.path(), rules("")).await?;
+    let output = run().output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let retained: Vec<i32> = dst
+        .query_one(
+            "SELECT ARRAY(SELECT id FROM orders WHERE id IN (90, 91) ORDER BY id)",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    assert_eq!(retained, [90]);
+
+    tokio::fs::write(
+        config.path(),
+        rules("\n        target:\n          delete_where: \"color <> 'keep'\""),
+    )
+    .await?;
+    let output = run().output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = rows().await?;
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[0], "february:blue");
+    assert!(after[1].ends_with(":keep"), "{after:?}");
+    assert_eq!(after[2], "january_rows:red");
+
+    tokio::fs::write(config.path(), rules("")).await?;
+    let output = run().arg("--target-truncate").output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(rows().await?, ["february:blue", "january_rows:red"]);
+
+    dst.batch_execute("INSERT INTO orders SELECT id, 'green' FROM orders;")
+        .await?;
+    let before = target.stderr().await?;
+    let run_leaf = || {
+        let mut command = run();
+        command.args(["--tables", "public.january_rows"]);
+        command
+    };
+    let output = run_leaf().output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        rows().await?,
+        ["february:blue", "february:blue", "january_rows:red"]
+    );
+    let after = target.stderr().await?;
+    let statements = after
+        .strip_prefix(&before)
+        .context("Read new destination log entries")?;
+    assert_eq!(
+        statements
+            .matches("DELETE FROM \"public\".\"orders\" WHERE")
+            .count(),
+        1,
+        "{statements}"
+    );
+
+    tokio::fs::write(
+        config.path(),
+        "copy_rules:\n  tables:\n    - public.january_rows:\n        where: \"color = 'blue'\"\n",
+    )
+    .await?;
+    let output = run_leaf().output().await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(rows().await?, ["february:blue"]);
     Ok(())
 }

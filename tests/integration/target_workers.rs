@@ -66,18 +66,26 @@ async fn worker_imports_once_and_reuses_one_destination_session_across_transacti
 
     let log = database.stderr().await?;
     let imports = statement_backends(&log, |sql| sql.starts_with("SET TRANSACTION SNAPSHOT "));
-    // One import to read layouts and one for the worker's entire loop.
-    assert_eq!(imports.len(), 2, "{log}");
-    assert_ne!(imports[0], imports[1], "{log}");
+    // The planner exports its snapshot once. The worker imports it for its entire loop.
+    assert_eq!(imports.len(), 1, "{log}");
+    let exporter = statement_backends(&log, |sql| sql == "SELECT pg_catalog.pg_export_snapshot()");
+    assert_eq!(exporter.len(), 1, "{log}");
+    assert_ne!(imports[0], exporter[0], "{log}");
     let source_locks = statement_backends(&log, |sql| {
         sql.starts_with("LOCK TABLE ") && sql.ends_with(" IN ACCESS SHARE MODE NOWAIT")
     });
     let source_copies = statement_backends(&log, |sql| sql.starts_with("COPY (SELECT "));
-    assert_eq!(source_locks, [imports[1]; 4], "{log}");
+    assert_eq!(source_locks, [imports[0]; 4], "{log}");
     assert_eq!(source_copies, source_locks, "{log}");
 
-    let begins = statement_backends(&log, |sql| sql == "BEGIN");
-    let commits = statement_backends(&log, |sql| sql == "COMMIT");
+    let begins: Vec<_> = statement_backends(&log, |sql| sql == "BEGIN")
+        .into_iter()
+        .filter(|pid| *pid != exporter[0])
+        .collect();
+    let commits: Vec<_> = statement_backends(&log, |sql| sql == "COMMIT")
+        .into_iter()
+        .filter(|pid| *pid != exporter[0])
+        .collect();
     // Each of the first two tables sends 512 KiB: "1\t1\t", 524283 payload bytes,
     // and a newline. Together they hit 1 MiB exactly. The oversized
     // third table and the remaining fourth table each get their own transaction.
@@ -204,12 +212,14 @@ async fn no_target_locks_skips_the_destination_guard_only() -> Result<()> {
     let log = database.stderr().await?;
     let locks = statement_backends(&log, |sql| sql.starts_with("LOCK TABLE "));
     let worker_locks = statement_backends(&log, |sql| {
-        sql == r#"LOCK TABLE "public"."events" IN ACCESS SHARE MODE NOWAIT"#
+        sql == r#"LOCK TABLE ONLY "public"."events" IN ACCESS SHARE MODE NOWAIT"#
     });
     assert_eq!(worker_locks.len(), 1, "{log}");
-    assert_eq!(locks, worker_locks, "{log}");
+    assert_eq!(locks.len(), 2, "{log}");
+    assert_ne!(locks[0], worker_locks[0], "{log}");
+    assert_eq!(locks[1..], worker_locks, "{log}");
     assert_eq!(
-        locks,
+        worker_locks,
         statement_backends(&log, |sql| sql.starts_with("COPY (SELECT ")),
         "{log}"
     );
@@ -219,7 +229,9 @@ async fn no_target_locks_skips_the_destination_guard_only() -> Result<()> {
 fn statement_backends(log: &str, matches: impl Fn(&str) -> bool) -> Vec<&str> {
     log.lines()
         .filter_map(|line| {
-            let (prefix, statement) = line.split_once("statement: ")?;
+            let (prefix, statement) = line
+                .split_once("statement: ")
+                .or_else(|| line.split_once("execute <unnamed>: "))?;
             if !matches(statement) {
                 return None;
             }

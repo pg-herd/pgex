@@ -5,7 +5,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use crate::connection::Session;
 
 use super::{
-    CopyJob,
+    CopyJob, PostgresTable,
     predicate::{bind_value, copy_condition, where_clause},
 };
 
@@ -16,30 +16,40 @@ pub(super) struct TableWriteResult {
     pub(super) payload_bytes: u64,
 }
 
-pub(super) fn only_keyword(job: &CopyJob) -> &'static str {
+fn source_only_keyword(job: &CopyJob) -> &'static str {
     match job {
         CopyJob::TableAndDescendants(_) => "",
-        CopyJob::Table(_) => "ONLY ",
+        CopyJob::Table(_) | CopyJob::CopyThroughRoot { .. } => "ONLY ",
+    }
+}
+
+fn destination_only_keyword(job: &CopyJob) -> &'static str {
+    if matches!(job, CopyJob::Table(_)) {
+        "ONLY "
+    } else {
+        ""
     }
 }
 
 pub(super) async fn lock_copy_source(source: &Session, job: &CopyJob) -> Result<()> {
-    let table = &job.table().name;
-    let only = only_keyword(job);
-    let relation = source
-        .client()
-        .quote_qualified_identifier(table.schema(), table.table())
-        .await?;
+    let only = source_only_keyword(job);
     // COPY runs on a separate connection. If the planner holds a shared lock,
     // queued DDL can block the reader while waiting for the planner to finish.
     // NOWAIT breaks that dependency before we refresh the destination.
-    source
-        .client()
-        .batch_execute(&format!(
-            "LOCK TABLE {only}{relation} IN ACCESS SHARE MODE NOWAIT"
-        ))
-        .await
-        .with_context(|| format!("Acquire source COPY lock on {relation} without waiting"))
+    for table in job.sources() {
+        let relation = source
+            .client()
+            .quote_qualified_identifier(table.name.schema(), table.name.table())
+            .await?;
+        source
+            .client()
+            .batch_execute(&format!(
+                "LOCK TABLE {only}{relation} IN ACCESS SHARE MODE NOWAIT"
+            ))
+            .await
+            .with_context(|| format!("Acquire source COPY lock on {relation} without waiting"))?;
+    }
+    Ok(())
 }
 
 pub(super) async fn copy_job(
@@ -47,16 +57,29 @@ pub(super) async fn copy_job(
     destination: &Session,
     job: &CopyJob,
 ) -> Result<TableWriteResult> {
-    let table = job.table();
-    let only = only_keyword(job);
+    let mut payload_bytes = 0_u64;
+    for table in job.sources() {
+        let write = copy_table(source, destination, job, table).await?;
+        payload_bytes = payload_bytes.saturating_add(write.payload_bytes);
+    }
+    Ok(TableWriteResult { payload_bytes })
+}
+
+async fn copy_table(
+    source: &Session,
+    destination: &Session,
+    job: &CopyJob,
+    table: &PostgresTable,
+) -> Result<TableWriteResult> {
+    let only = source_only_keyword(job);
     let mut destination_guard = destination.client().connection().await?;
     let destination = destination_guard.get().await?;
     let mut source_guard = source.client().connection().await?;
     let source = source_guard.get().await?;
     let source_relation =
         source.quote_qualified_identifier(table.name.schema(), table.name.table())?;
-    let target_relation =
-        destination.quote_qualified_identifier(table.name.schema(), table.name.table())?;
+    let target_relation = destination
+        .quote_qualified_identifier(job.destination().schema(), job.destination().table())?;
     let source_columns = table
         .columns
         .iter()
@@ -88,15 +111,15 @@ pub(super) async fn copy_job(
 }
 
 pub(super) async fn delete_rows(destination: &Session, job: &CopyJob) -> Result<()> {
-    let table = job.table();
+    let table = job.destination();
     let relation = destination
         .client()
-        .quote_qualified_identifier(table.name.schema(), table.name.table())
+        .quote_qualified_identifier(table.schema(), table.table())
         .await?;
-    let only = only_keyword(job);
+    let only = destination_only_keyword(job);
     let mut sql = format!("DELETE FROM {only}{relation}");
     let mut binds = Vec::new();
-    if let Some(predicate) = &table.delete_filter {
+    if let Some(predicate) = job.delete_filter() {
         sql.push_str(&where_clause(&predicate.sql));
         binds.extend(
             predicate
@@ -119,10 +142,10 @@ pub(super) async fn truncate_tables(destination: &Session, jobs: &[CopyJob]) -> 
         let connection = guard.get().await?;
         jobs.iter()
             .map(|job| {
-                let table = &job.table().name;
+                let table = job.destination();
                 let relation =
                     connection.quote_qualified_identifier(table.schema(), table.table())?;
-                Ok(format!("{}{relation}", only_keyword(job)))
+                Ok(format!("{}{relation}", destination_only_keyword(job)))
             })
             .collect::<Result<Vec<_>>>()?
             .join(", ")

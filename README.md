@@ -423,6 +423,14 @@ DELETE uses the effective source condition. `skip_delete` skips deletion, while
 `truncate` replaces it with whole-table truncation and takes priority over
 `skip_delete`.
 
+For a hash partition, a leaf's `where` filters source COPY only. Pgex rejects
+`target.delete_where` on a hash leaf. Set it on the partition root to control
+DELETE. Without it, DELETE uses the root's effective source condition. When
+only some leaves are selected, pgex still runs one DELETE at the destination
+root and copies only the selected source leaves. PostgreSQL routes those rows
+to the destination partitions. Without an effective DELETE condition, the
+DELETE clears the whole destination tree.
+
 Every YAML condition is syntax-checked when the file is loaded, even if a CLI
 setting will replace it. Parameter values are checked for all conditions retained
 after merging, including rules that might not match a table in this run.

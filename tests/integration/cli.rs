@@ -402,7 +402,9 @@ async fn cli_reports_when_a_selected_relation_has_no_table_layout() -> Result<()
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains(r#"No table layout found for "public"."events_view""#),
+        error.contains(
+            r#"Selected source relation "public"."events_view" is not a plain or partitioned table"#
+        ),
         "{error}"
     );
     Ok(())
@@ -425,7 +427,7 @@ async fn cli_names_the_supplied_table_when_its_schema_is_missing() -> Result<()>
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains(r#"No table layout found for "missing_schema"."events""#),
+        error.contains("No table layout found for missing_schema.events"),
         "{error}"
     );
     Ok(())
@@ -449,20 +451,17 @@ async fn omitted_table_list_locks_discovered_tables_but_explicit_list_only_locks
         .batch_execute("BEGIN; LOCK TABLE audit.documents IN ACCESS EXCLUSIVE MODE")
         .await?;
 
-    let connection_string = format!(
-        "{}?options=-c%20lock_timeout%3D1s",
-        database.connection_string
-    );
     let run = || {
         let mut command = Command::new(pgex_binary());
         command
+            .kill_on_drop(true)
             .arg("--source")
-            .arg(&connection_string)
+            .arg(&database.connection_string)
             .arg("--ca")
             .arg(database.ca.path())
             .env("PGEX_SOURCE_PASSWORD", &database.password)
             .arg("--target")
-            .arg(&connection_string)
+            .arg(&database.connection_string)
             .arg("--target-ca")
             .arg(database.ca.path())
             .env("PGEX_TARGET_PASSWORD", &database.password);
@@ -470,7 +469,11 @@ async fn omitted_table_list_locks_discovered_tables_but_explicit_list_only_locks
     };
 
     let explicit = run().args(["--tables", "public.events"]).output().await?;
-    let discovered = run().output().await?;
+    let discovered = tokio::time::timeout(std::time::Duration::from_secs(5), run().output()).await;
+    assert!(
+        discovered.is_err(),
+        "Discovery should wait for the table lock"
+    );
     blocker.client().batch_execute("ROLLBACK").await?;
     blocker.close().await;
 
@@ -480,9 +483,6 @@ async fn omitted_table_list_locks_discovered_tables_but_explicit_list_only_locks
         String::from_utf8_lossy(&explicit.stderr)
     );
     assert_eq!(explicit.stdout, b"Sync complete.\n");
-    assert!(!discovered.status.success());
-    let error = String::from_utf8_lossy(&discovered.stderr);
-    assert!(error.contains("lock timeout"), "{error}");
     Ok(())
 }
 
