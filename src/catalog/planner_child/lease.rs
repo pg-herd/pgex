@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use tokio::{process::ChildStdin, task::JoinHandle};
 
 use super::process;
@@ -16,6 +16,19 @@ impl CloneSourceLease {
     /// Snapshot ID for readers that import it while this source is open.
     pub fn snapshot_id(&self) -> &str {
         &self.snapshot_id
+    }
+
+    /// Wait for the child holding the snapshot and table locks to exit.
+    ///
+    /// If this wait completes, the child has already been reaped. Drop the lease.
+    /// If the wait is cancelled, `finish()` can still release and reap the child.
+    pub async fn wait_for_source_loss(&mut self) -> anyhow::Error {
+        let error = match (&mut self.child_exit).await {
+            Ok(Ok(())) => anyhow!("Planner process exited before COPY finished"),
+            Ok(Err(error)) => error,
+            Err(error) => error.into(),
+        };
+        error.context("Source planner lost its table locks")
     }
 
     /// Release the source resources after the last source COPY transaction ends.

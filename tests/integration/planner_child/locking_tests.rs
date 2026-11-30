@@ -239,6 +239,50 @@ async fn wait_for_disconnect(observer: &pgex::connection::Session, pid: i32) -> 
 }
 
 #[tokio::test]
+async fn lease_reports_planner_source_session_loss() -> Result<()> {
+    use std::time::Duration;
+
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = db.connector().await?;
+    let observer = connector.connect().await?;
+    let sql = observer.client();
+    sql.batch_execute("CREATE TABLE held(i int)").await?;
+    let (mut source_lease, plan) = PlannerChild::start_with_command(
+        planner_command(None)?,
+        &connector,
+        Profile::Clone,
+        &[],
+        &Default::default(),
+        None,
+    )
+    .await?;
+
+    let lock = sql
+        .query_one(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $1 AND relation = 'held'::regclass
+             AND mode = 'AccessShareLock' AND granted)",
+            &[&plan.backend_pid],
+        )
+        .await?;
+    assert!(lock.get::<bool, _>(0));
+
+    let terminated = sql
+        .query_one(
+            "SELECT pg_terminate_backend($1, 5000)",
+            &[&plan.backend_pid],
+        )
+        .await?;
+    assert!(terminated.get::<bool, _>(0));
+
+    let error =
+        tokio::time::timeout(Duration::from_secs(5), source_lease.wait_for_source_loss()).await?;
+    assert_eq!(error.to_string(), "Source planner lost its table locks");
+    sql.batch_execute("BEGIN; LOCK TABLE held IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn closing_the_request_pipe_releases_planner_locks() -> Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
