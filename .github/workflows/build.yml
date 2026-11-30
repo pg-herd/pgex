@@ -104,8 +104,8 @@ jobs:
         run: |
           for test in \
             cli:: \
-            target_transfer::applies_a_delete_filter_separately_from_a_copy_predicate \
-            target_transfer::exporter_timeout_during_copy_closes_workers_and_restores_destination_rows
+            target_transfer::row_filter_tests::applies_a_delete_filter_separately_from_a_copy_predicate \
+            target_transfer::source_snapshot_tests::exporter_timeout_during_copy_closes_workers_and_restores_destination_rows
           do
             cargo test --locked --target "$RUST_TARGET" --test integration "$test" -- --test-threads=2
           done
