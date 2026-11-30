@@ -78,7 +78,9 @@ pub fn plan_sync<'a>(
         let table = plan_table(layout, selection, filters, &table_filters, &delete_filters);
         if let Some(root) = &layout.partition_root {
             hash_leaves.entry(&root.name).or_default().push(table);
-        } else if skips_extension(&table, refresh, &delete_filters) {
+        } else if table.dump_filter.is_some()
+            && skips_extension_refresh(refresh, layout, selection, &delete_filters)
+        {
             skipped_extension_tables.push(&layout.name);
         } else {
             tables.push(table);
@@ -96,11 +98,7 @@ pub fn plan_sync<'a>(
             &delete_filters,
         );
         if leaves.iter().any(|leaf| leaf.dump_filter.is_some())
-            && match refresh {
-                RefreshMode::Append => false,
-                RefreshMode::Delete => !delete_filters.contains_key(&root.layout.name),
-                RefreshMode::Truncate => true,
-            }
+            && skips_extension_refresh(refresh, &root.layout, selection, &delete_filters)
         {
             ensure!(
                 !matches!(refresh, RefreshMode::Truncate),
@@ -165,17 +163,17 @@ fn plan_table<'a>(
     }
 }
 
-fn skips_extension(
-    table: &SyncTable<'_>,
+fn skips_extension_refresh(
     refresh: RefreshMode,
+    layout: &TableLayout,
+    selection: &SyncCatalog,
     delete_filters: &BTreeMap<&QualifiedTable, &TableFilter>,
 ) -> bool {
-    table.dump_filter.is_some()
-        && match refresh {
-            RefreshMode::Append => false,
-            RefreshMode::Delete => !delete_filters.contains_key(&table.layout.name),
-            RefreshMode::Truncate => true,
-        }
+    match refresh {
+        RefreshMode::Append => false,
+        RefreshMode::Delete => filter_for_table(layout, selection, delete_filters).is_none(),
+        RefreshMode::Truncate => true,
+    }
 }
 
 fn filter_for_table<'a>(

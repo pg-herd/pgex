@@ -4,7 +4,10 @@ use pgex::{
     catalog::planner_child::{PlannerChild, Profile},
     config::compiled::SourceFilterPolicy,
     connection::Row,
-    plan::planner::{RefreshMode, plan_sync},
+    plan::{
+        copy_selection::select_tables_for_sync,
+        planner::{RefreshMode, plan_sync},
+    },
     snapshot::{SnapshotOptions, SnapshotTimeouts, with_source_readers},
     targets::{DEFAULT_COMMIT_GROUP_MIB, PostgresTarget, PostgresTargetOptions, Target},
 };
@@ -384,7 +387,8 @@ async fn selective_clone_preserves_nested_partition_routing() -> Result<()> {
         table_filters: Vec::new(),
         table_rules: Vec::new(),
     };
-    let copy_plan = plan_sync(&catalog, &filters, &[], RefreshMode::Append)?;
+    let selection = select_tables_for_sync(&result, &["public.events".parse()?])?;
+    let copy_plan = plan_sync(&selection, &filters, &[], RefreshMode::Append)?;
     let destination = PostgresTarget::new(
         target_connector,
         PostgresTargetOptions {

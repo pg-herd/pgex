@@ -424,9 +424,9 @@ the selected set are rejected.
 An explicit `target.delete_where` applies only to the destination, independently
 of `has_column`. It can also be the table's only setting. When it is omitted,
 DELETE uses an applicable partition parent override or the effective source
-condition. Use unqualified column names in inherited partition rules. `skip_delete` skips deletion, while
-`truncate` replaces it with whole-table truncation and takes priority over
-`skip_delete`.
+condition. Use unqualified column names in inherited partition rules.
+`skip_delete` skips deletion, while `truncate` replaces it with whole-table
+truncation and takes priority over `skip_delete`.
 
 For a hash partition, a leaf's `where` filters source COPY only. Pgex rejects
 `target.delete_where` on a hash leaf. Set it on the partition root to control
@@ -453,6 +453,9 @@ reports the skip and continues with the other tables. An explicit delete
 condition applies as written and can delete rows installed by the extension.
 `--target-skip-delete` appends the filtered rows. `--target-truncate` skips
 tables with an active extension filter because it clears the whole table.
+When an active extension filter would cause pgex to skip a selected hash leaf,
+pgex skips DELETE for the whole tree and omits its COPY jobs. TRUNCATE fails
+before writing in that case.
 
 Use `--ignore-extension-config-dump-filter` or set
 `copy_rules.ignore_extension_config_dump_filter: true` to ignore the
