@@ -33,13 +33,15 @@ struct Settings {
     lock_wait_timeout_ms: u32,
     transaction_timeout_ms: u32,
     idle_in_transaction_timeout_ms: u32,
+    client_connection_check_interval_ms: u32,
     selected: *const SelectedTable,
     selected_count: usize,
 }
 
-pub struct TransactionTimeouts {
+pub struct TransactionOptions {
     pub transaction_ms: u32,
     pub idle_in_transaction_ms: u32,
+    pub client_connection_check_interval_ms: u32,
 }
 
 #[repr(C)]
@@ -69,7 +71,7 @@ pub unsafe fn discover_and_plan_schema(
     profile: Profile,
     selected: &[(CString, CString)],
     connection: std::ptr::NonNull<pq_sys::PGconn>,
-    timeouts: TransactionTimeouts,
+    transaction: TransactionOptions,
     lock_wait_timeout_ms: u32,
 ) -> NativePlan {
     unsafe extern "C" {
@@ -120,8 +122,9 @@ pub unsafe fn discover_and_plan_schema(
         select_dependencies: matches!(profile, Profile::Clone | Profile::CloneSchemaOnly),
         tables_only: profile == Profile::TablesOnly,
         lock_wait_timeout_ms,
-        transaction_timeout_ms: timeouts.transaction_ms,
-        idle_in_transaction_timeout_ms: timeouts.idle_in_transaction_ms,
+        transaction_timeout_ms: transaction.transaction_ms,
+        idle_in_transaction_timeout_ms: transaction.idle_in_transaction_ms,
+        client_connection_check_interval_ms: transaction.client_connection_check_interval_ms,
         selected: selected.as_ptr(),
         selected_count: selected.len(),
     };

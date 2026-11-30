@@ -19,6 +19,10 @@ pub(super) struct Startup {
     pub(super) transaction_timeout_ms: u32,
     #[prost(uint32, tag = "9")]
     pub(super) idle_in_transaction_timeout_ms: u32,
+    #[prost(uint32, tag = "10")]
+    pub(super) lock_wait_timeout_ms: u32,
+    #[prost(uint32, tag = "11")]
+    pub(super) client_connection_check_interval_ms: u32,
 }
 
 #[derive(Message)]
@@ -55,6 +59,8 @@ pub(super) struct FinishedPlan {
     pub(super) snapshot_id: String,
     #[prost(int32, tag = "12")]
     pub(super) backend_pid: i32,
+    #[prost(bool, tag = "13")]
+    pub(super) standby: bool,
 }
 
 #[derive(Message)]

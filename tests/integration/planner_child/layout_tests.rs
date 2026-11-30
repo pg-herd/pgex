@@ -30,12 +30,13 @@ async fn planner_reply_includes_owned_source_table_layouts() -> Result<()> {
         .get::<String, _>(0)
         .parse::<u32>()?;
 
-    let (source_lease, result) = PlannerChild::start(
+    let (source_lease, result) = PlannerChild::start_with_command(
         planner_command(None)?,
         &connector,
         Profile::Clone,
         &[],
-        Default::default(),
+        &Default::default(),
+        None,
     )
     .await?;
     source_lease.finish().await?;

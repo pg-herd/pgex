@@ -10,7 +10,7 @@ use tokio::io::{self, AsyncWriteExt};
 use cli::{Cli, resolve_password};
 use job_runner::{JobRunner, SyncJob};
 use pgex::{
-    catalog::CatalogReader,
+    catalog::{CatalogReader, planner_child},
     config::{
         compiled::TableSelection, compiler::compile_config, loader, snapshot_mode::SnapshotMode,
     },
@@ -21,9 +21,11 @@ use pgex::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let cli = Cli::parse()
-        .into_input()
-        .unwrap_or_else(|error| error.exit());
+    let cli = Cli::parse();
+    if cli.planner_child {
+        return planner_child::run().await;
+    }
+    let cli = cli.into_input().unwrap_or_else(|error| error.exit());
     let file = match cli.config_path {
         Some(path) => Some(loader::load(&path).await?),
         None => None,

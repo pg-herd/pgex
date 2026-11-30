@@ -25,12 +25,13 @@ async fn truncated_reply_is_rejected_and_child_is_reaped() -> Result<()> {
             ),
         )?;
         fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
-        let error = PlannerChild::start(
+        let error = PlannerChild::start_with_command(
             Command::new(&child),
             &connector,
             Profile::Clone,
             &[],
-            Default::default(),
+            &Default::default(),
+            None,
         )
         .await
         .err()

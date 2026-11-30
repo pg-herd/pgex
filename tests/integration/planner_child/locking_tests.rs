@@ -3,7 +3,7 @@ use anyhow::Result;
 use pgex::{
     catalog::planner_child::{PlannerChild, Profile},
     connection::Row,
-    snapshot::SnapshotTimeouts,
+    snapshot::{SnapshotOptions, SnapshotTimeouts},
 };
 
 #[tokio::test]
@@ -21,15 +21,19 @@ async fn child_transaction_timeout_cancels_blocked_discovery() -> Result<()> {
         .await?;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        PlannerChild::start(
+        PlannerChild::start_with_command(
             planner_command(None)?,
             &connector,
             Profile::Clone,
             &[],
-            SnapshotTimeouts {
-                transaction_ms: 1_000,
+            &SnapshotOptions {
+                exporter_timeouts: SnapshotTimeouts {
+                    transaction_ms: 1_000,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
+            None,
         ),
     )
     .await?;
@@ -40,6 +44,131 @@ async fn child_transaction_timeout_cancels_blocked_discovery() -> Result<()> {
         format!("{error:#}").contains("transaction timeout"),
         "{error:#}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn clone_times_out_during_pg_dump_table_locking() -> Result<()> {
+    use std::{num::NonZeroU32, time::Duration};
+
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = db.connector().await?;
+    let blocker = connector.connect().await?;
+    let sql = blocker.client();
+    sql.batch_execute(
+        "CREATE TABLE public.blocked(id int);
+         CREATE TABLE public.chosen(id int);
+         ALTER ROLE pgex_test SET log_statement = 'all';",
+    )
+    .await?;
+    sql.batch_execute("BEGIN; LOCK TABLE public.blocked IN ACCESS EXCLUSIVE MODE")
+        .await?;
+
+    let selected = ["public.chosen".parse()?];
+    let plan = async || {
+        PlannerChild::start_with_command(
+            planner_command(None)?,
+            &connector,
+            Profile::Clone,
+            &selected,
+            &Default::default(),
+            NonZeroU32::new(250),
+        )
+        .await
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), plan())
+        .await?
+        .err()
+        .expect("clone acquired the lock before the blocker released it");
+    let error = format!("{error:#}");
+    assert!(error.contains("due to lock timeout"), "{error}");
+    assert!(
+        error.contains("Query was: LOCK TABLE public.blocked"),
+        "{error}"
+    );
+
+    sql.batch_execute("ROLLBACK").await?;
+    let (lease, plan) = plan().await?;
+    assert!(
+        plan.actions
+            .pre_data
+            .iter()
+            .any(|action| action.tag == b"chosen")
+    );
+    lease.finish().await?;
+
+    let trace = db.stderr().await?;
+    assert!(!trace.contains("statement: SHOW lock_timeout"), "{trace}");
+    let timeout = "statement: SET LOCAL lock_timeout = 250";
+    assert_eq!(trace.matches(timeout).count(), 2, "{trace}");
+    let (_, after_timeout) = trace
+        .rsplit_once(timeout)
+        .expect("planner did not set the configured lock timeout");
+    assert!(
+        after_timeout.contains("LOCK TABLE public.blocked"),
+        "{after_timeout}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_and_clone_release_table_locks_when_policy_discovery_times_out() -> Result<()> {
+    use std::{num::NonZeroU32, time::Duration};
+
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = db.connector().await?;
+    let blocker = connector.connect().await?;
+    blocker
+        .client()
+        .batch_execute(
+            "CREATE TABLE public.orders(id int);
+         CREATE VIEW public.visibility AS SELECT true AS enabled;
+         ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY visible_orders ON public.orders
+             USING (EXISTS (SELECT 1 FROM public.visibility WHERE enabled));",
+        )
+        .await?;
+    blocker
+        .client()
+        .batch_execute("BEGIN; LOCK TABLE public.visibility IN ACCESS EXCLUSIVE MODE")
+        .await?;
+
+    let observer = connector.connect().await?;
+    let selected = ["public.orders".parse()?];
+    for profile in [Profile::TablesOnly, Profile::Clone] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            PlannerChild::start_with_command(
+                planner_command(None)?,
+                &connector,
+                profile,
+                &selected,
+                &Default::default(),
+                NonZeroU32::new(250),
+            ),
+        )
+        .await?
+        .err()
+        .expect("planner accepted the policy before the blocker released the view");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("due to lock timeout"),
+            "{profile:?}: {error}"
+        );
+        assert!(
+            error.contains("JOIN pg_catalog.pg_policy"),
+            "{profile:?}: {error}"
+        );
+
+        // The view stays locked while we verify that the planner released its table lock.
+        observer
+            .client()
+            .batch_execute(
+                "BEGIN; LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK",
+            )
+            .await?;
+    }
+    blocker.client().batch_execute("ROLLBACK").await?;
     Ok(())
 }
 
@@ -58,12 +187,13 @@ async fn cancelled_catalog_lock_returns_no_partial_plan() -> Result<()> {
         .batch_execute("BEGIN; LOCK TABLE public.block_child IN ACCESS EXCLUSIVE MODE")
         .await?;
     let planner = tokio::spawn(async move {
-        PlannerChild::start(
+        PlannerChild::start_with_command(
             planner_command(None)?,
             &connector,
             Profile::Clone,
             &[],
-            Default::default(),
+            &Default::default(),
+            None,
         )
         .await
     });
@@ -125,12 +255,13 @@ async fn closing_the_request_pipe_releases_planner_locks() -> Result<()> {
         "#!/bin/sh\n\"$@\" <&0\nstatus=$?\nprintf '%s\\n' \"$status\" > \"$0.status\"\nexit \"$status\"\n",
     )?;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
-    let (source_lease, result) = PlannerChild::start(
+    let (source_lease, result) = PlannerChild::start_with_command(
         planner_command(Some(&launcher))?,
         &connector,
         Profile::Clone,
         &[],
-        Default::default(),
+        &Default::default(),
+        None,
     )
     .await?;
     let lock_holder = sql
@@ -216,12 +347,13 @@ async fn ddl_queued_behind_schema_child_waits_for_explicit_release() -> Result<(
         let connector = connector.clone();
         let selected = selected.clone();
         async move {
-            PlannerChild::start(
+            PlannerChild::start_with_command(
                 planner_command(None)?,
                 &connector,
                 Profile::Clone,
                 &selected,
-                Default::default(),
+                &Default::default(),
+                None,
             )
             .await
         }
@@ -281,12 +413,13 @@ async fn ddl_queued_behind_schema_child_waits_for_explicit_release() -> Result<(
     source_lease.finish().await?;
     tokio::time::timeout(Duration::from_secs(5), alteration).await???;
     wait_for_disconnect(&observer, child_pid).await?;
-    let (source_lease, plan) = PlannerChild::start(
+    let (source_lease, plan) = PlannerChild::start_with_command(
         planner_command(None)?,
         &connector,
         Profile::Clone,
         &selected,
-        Default::default(),
+        &Default::default(),
+        None,
     )
     .await?;
     assert_eq!(

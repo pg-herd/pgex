@@ -9,11 +9,12 @@ use super::{
     },
     timing::{PlannerTiming, monotonic_ns},
 };
-use crate::{connection::Connector, snapshot::SnapshotTimeouts, table::QualifiedTable};
+use crate::{connection::Connector, snapshot::SnapshotOptions, table::QualifiedTable};
 use anyhow::{Context, Result, bail, ensure};
 use pg_dump_planner::Profile;
 use std::{
     io::{self, Write, pipe},
+    num::NonZeroU32,
     os::fd::{AsFd, AsRawFd, BorrowedFd},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -24,6 +25,9 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, Command},
     task::JoinHandle,
 };
+
+/// Hidden argument used when launching the current executable as a planner.
+pub const PLANNER_CHILD_FLAG: &str = "pgex-planner-child";
 
 pub struct PlannerChild {
     process: Child,
@@ -42,11 +46,33 @@ impl PlannerChild {
     /// The caller can validate the requested tables on the returned plan and
     /// finish the lease if it rejects the plan.
     pub async fn start(
+        connector: &Connector,
+        profile: Profile,
+        tables: &[QualifiedTable],
+        options: &SnapshotOptions,
+        lock_wait_timeout_ms: Option<NonZeroU32>,
+    ) -> Result<(CloneSourceLease, Planned)> {
+        let mut command = Command::new(std::env::current_exe().context("Locate pgex executable")?);
+        command.arg(format!("--{PLANNER_CHILD_FLAG}"));
+        Self::start_with_command(
+            command,
+            connector,
+            profile,
+            tables,
+            options,
+            lock_wait_timeout_ms,
+        )
+        .await
+    }
+
+    /// Start a supplied executable so integration tests can exercise the child protocol.
+    pub async fn start_with_command(
         command: Command,
         connector: &Connector,
         profile: Profile,
         tables: &[QualifiedTable],
-        exporter_timeouts: SnapshotTimeouts,
+        options: &SnapshotOptions,
+        lock_wait_timeout_ms: Option<NonZeroU32>,
     ) -> Result<(CloneSourceLease, Planned)> {
         let started = monotonic_ns();
         let (reply_reader, reply_writer) = pipe()?;
@@ -67,8 +93,10 @@ impl PlannerChild {
                 })
                 .collect(),
             conninfo: connector.resolved_conninfo().to_str()?.to_owned(),
-            transaction_timeout_ms: exporter_timeouts.transaction_ms,
-            idle_in_transaction_timeout_ms: exporter_timeouts.idle_in_transaction_ms,
+            transaction_timeout_ms: options.exporter_timeouts.transaction_ms,
+            idle_in_transaction_timeout_ms: options.exporter_timeouts.idle_in_transaction_ms,
+            lock_wait_timeout_ms: lock_wait_timeout_ms.map_or(0, NonZeroU32::get),
+            client_connection_check_interval_ms: options.client_connection_check_interval_ms,
         };
         write_message(&mut planner_child.requests, &startup).await?;
         let diagnostics = tokio::spawn(read_diagnostics(
@@ -158,6 +186,8 @@ impl PlannerChild {
                 through_plan: Duration::from_nanos(decoded_at - started),
             },
             backend_pid: finished_plan.backend_pid,
+            standby: finished_plan.standby,
+            selected: tables.to_vec(),
         };
         Ok((source_lease, plan))
     }

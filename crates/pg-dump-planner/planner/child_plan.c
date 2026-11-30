@@ -15,6 +15,7 @@ typedef struct {
     uint32_t lock_wait_timeout_ms;
     uint32_t transaction_timeout_ms;
     uint32_t idle_in_transaction_timeout_ms;
+    uint32_t client_connection_check_interval_ms;
     const PgexSelectedTable *selected;
     size_t selected_count;
 } PgexSettings;
@@ -181,6 +182,12 @@ void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connect
             pg_fatal("nonzero idle transaction timeout requires PostgreSQL 9.6+");
         char *query = psprintf("SET LOCAL idle_in_transaction_session_timeout = %u",
                                settings->idle_in_transaction_timeout_ms);
+        ExecuteSqlStatement(fout, query);
+        pg_free(query);
+    }
+    if (fout->remoteVersion >= 140000) {
+        char *query = psprintf("SET LOCAL client_connection_check_interval = %u",
+                               settings->client_connection_check_interval_ms);
         ExecuteSqlStatement(fout, query);
         pg_free(query);
     }

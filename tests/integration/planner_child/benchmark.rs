@@ -57,12 +57,13 @@ async fn measure_planner_stages() -> Result<()> {
             let mut expected = None;
             let mut runs = Vec::new();
             for iteration in 0..=RUNS {
-                let (source_lease, result) = PlannerChild::start(
+                let (source_lease, result) = PlannerChild::start_with_command(
                     planner_command(None)?,
                     &local,
                     profile,
                     &selection,
-                    Default::default(),
+                    &Default::default(),
+                    None,
                 )
                 .await?;
                 let locks = sql.query("SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid=l.relation

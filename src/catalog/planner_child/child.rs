@@ -4,7 +4,7 @@ use crate::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pg_dump_planner::{Profile, TransactionTimeouts};
+use pg_dump_planner::{Profile, TransactionOptions};
 use std::{
     collections::HashSet,
     ffi::CString,
@@ -49,13 +49,18 @@ pub async fn run() -> Result<()> {
         conninfo,
         transaction_timeout_ms,
         idle_in_transaction_timeout_ms,
+        lock_wait_timeout_ms,
+        client_connection_check_interval_ms,
     } = read_frame(&mut requests)
         .await?
         .context("Missing planner startup frame")?;
     let profile = Profile::try_from(profile).context("Unknown planner profile")?;
     let startup_received = monotonic_ns();
     let connector = Connector::new(&conninfo, None, None).await?;
-    let source = connector.connect().await?;
+    let source = connector
+        .connect()
+        .await
+        .unwrap_or_else(|error| report_failure(error));
     let connected = monotonic_ns();
     let standby: bool = source
         .client()
@@ -88,11 +93,12 @@ pub async fn run() -> Result<()> {
             profile,
             &selected,
             connection,
-            TransactionTimeouts {
+            TransactionOptions {
                 transaction_ms: transaction_timeout_ms,
                 idle_in_transaction_ms: idle_in_transaction_timeout_ms,
+                client_connection_check_interval_ms,
             },
-            0,
+            lock_wait_timeout_ms,
         )
     };
 
@@ -104,12 +110,7 @@ pub async fn run() -> Result<()> {
         export_snapshot(&source).await
     }
     .await;
-    let snapshot_id = snapshot_id.unwrap_or_else(|error| {
-        // Report the error before the kernel closes the reply pipe. The
-        // parent reaps the planner as soon as it sees an incomplete reply.
-        eprintln!("{error:#}");
-        std::process::exit(1);
-    });
+    let snapshot_id = snapshot_id.unwrap_or_else(|error| report_failure(error));
     let selected_names: HashSet<_> = selected
         .iter()
         .map(|(schema, name)| (schema.as_bytes(), name.as_bytes()))
@@ -130,6 +131,7 @@ pub async fn run() -> Result<()> {
         matched_relations,
         snapshot_id,
         backend_pid,
+        standby,
         startup_received,
         connected,
         discovery_start: plan.discovery_start,
@@ -149,4 +151,11 @@ pub async fn run() -> Result<()> {
     }
     source.close().await;
     Ok(())
+}
+
+fn report_failure(error: anyhow::Error) -> ! {
+    // Report the error before the kernel closes the reply pipe. The
+    // parent reaps the planner as soon as it sees an incomplete reply.
+    eprintln!("{error:#}");
+    std::process::exit(1);
 }

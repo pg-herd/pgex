@@ -3,7 +3,7 @@ use anyhow::Result;
 use pgex::{
     catalog::planner_child::{PlannerChild, Profile},
     connection::Row,
-    snapshot::SnapshotTimeouts,
+    snapshot::{SnapshotOptions, SnapshotTimeouts},
 };
 
 #[tokio::test]
@@ -19,9 +19,10 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
     .await?;
     sql.batch_execute("ALTER ROLE pgex_test SET log_statement = 'all'")
         .await?;
-    for (profile, full) in [(Profile::Clone, true), (Profile::SchemaOnly, false)] {
+    for profile in [Profile::Clone, Profile::SchemaOnly, Profile::TablesOnly] {
+        let full = profile == Profile::Clone;
         let before = db.stderr().await?;
-        // The schema-only profile retains upstream -t behavior.
+        // Both selective profiles lock the requested table, leaving omitted tables alone.
         if !full {
             sql.batch_execute("BEGIN; LOCK TABLE omitted IN ACCESS EXCLUSIVE MODE")
                 .await?;
@@ -37,12 +38,16 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         };
         let (source_lease, result) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            PlannerChild::start(
+            PlannerChild::start_with_command(
                 planner_command(None)?,
                 &connector,
                 profile,
                 &selected,
-                exporter_timeouts,
+                &SnapshotOptions {
+                    exporter_timeouts,
+                    ..Default::default()
+                },
+                None,
             ),
         )
         .await??;
@@ -88,11 +93,27 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
                 full
             );
         }
+        assert!(setup_statements.contains(&"SET LOCAL client_connection_check_interval = 1000"));
         assert!(!trace.contains("SET TRANSACTION SNAPSHOT"));
         assert_eq!(
             trace.matches(inventory).count(),
             1,
             "relation inventory was read twice"
+        );
+        assert!(!trace.contains("SELECT c.oid FROM generate_subscripts"));
+        assert_eq!(
+            trace
+                .matches("OPERATOR(pg_catalog.=) c.relnamespace")
+                .count(),
+            1,
+            "each profile runs the upstream name lookup"
+        );
+        assert_eq!(
+            trace
+                .matches("WITH RECURSIVE partition_tree (relid)")
+                .count(),
+            usize::from(profile != Profile::SchemaOnly),
+            "clone and sync both use upstream descendant expansion"
         );
         let lock = if full {
             "statement: LOCK TABLE public.chosen, public.omitted IN ACCESS SHARE MODE"
@@ -110,42 +131,42 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         assert!(export_line.contains(&child_pid));
         assert!(trace.find(lock).unwrap() < trace.find(export).unwrap());
         assert!(trace.find(inventory).unwrap() < trace.find(lock).unwrap());
-        assert!(!trace.contains("SELECT c.oid FROM generate_subscripts"));
-        if full {
+        if profile == Profile::SchemaOnly {
+            assert!(result.copy_tables.is_empty());
+        } else {
             let chosen = result
                 .table_layouts
                 .iter()
                 .find(|layout| layout.name == b"chosen")
                 .expect("chosen table layout");
-            let copy_oids: Vec<_> = result
-                .copy_tables
-                .iter()
-                .map(|entry| entry.relation_oid)
-                .collect();
-            assert_eq!(copy_oids, [chosen.relation_oid]);
-        } else {
-            assert!(result.copy_tables.is_empty());
+            assert_eq!(result.copy_tables.len(), 1);
+            assert_eq!(result.copy_tables[0].relation_oid, chosen.relation_oid);
         }
-        let mut expected = if full {
-            archive::stock(&db, source_lease.snapshot_id(), true, &[])?
-        } else {
+        if !full {
             sql.batch_execute("ROLLBACK").await?;
-            archive::stock(&db, source_lease.snapshot_id(), false, &["public.chosen"])?
-        };
-        expected.pre_data.retain(|entry| entry.tag != b"omitted");
-        assert_eq!(result.actions, expected);
-        assert!(result.actions.pre_data.iter().any(|e| e.tag == b"chosen"));
-        assert!(!result.actions.pre_data.iter().any(|e| e.tag == b"omitted"));
+        }
+        if profile == Profile::TablesOnly {
+            assert!(result.actions.pre_data.is_empty());
+            assert!(result.actions.post_data.is_empty());
+        } else {
+            let patterns: &[_] = if full { &[] } else { &["public.chosen"] };
+            let mut expected = archive::stock(&db, source_lease.snapshot_id(), full, patterns)?;
+            expected.pre_data.retain(|entry| entry.tag != b"omitted");
+            assert_eq!(result.actions, expected);
+            assert!(result.actions.pre_data.iter().any(|e| e.tag == b"chosen"));
+            assert!(!result.actions.pre_data.iter().any(|e| e.tag == b"omitted"));
+        }
         source_lease.finish().await?;
     }
     let before_failure = db.stderr().await?;
     let selection = ["public.chosen".parse()?, "public.missing".parse()?];
-    let (source_lease, plan) = PlannerChild::start(
+    let (source_lease, plan) = PlannerChild::start_with_command(
         planner_command(None)?,
         &connector,
         Profile::Clone,
         &selection,
-        Default::default(),
+        &Default::default(),
+        None,
     )
     .await?;
     let failure = plan
@@ -168,12 +189,13 @@ async fn clone_selects_after_discovery_and_schema_only_keeps_stock_table_filter(
         ("public.unsupported", "is not a plain or partitioned table"),
     ] {
         let selected = [name.parse()?];
-        let (source_lease, plan) = PlannerChild::start(
+        let (source_lease, plan) = PlannerChild::start_with_command(
             planner_command(None)?,
             &connector,
             Profile::SchemaOnly,
             &selected,
-            Default::default(),
+            &Default::default(),
+            None,
         )
         .await?;
         let failure = plan
@@ -213,12 +235,13 @@ async fn selected_clone_keeps_transitive_schema_prerequisites_in_stock_order() -
     let selected = ["sales.orders".parse()?, "sales.shipments".parse()?];
     let (source_lease, result) = tokio::time::timeout(
         Duration::from_secs(15),
-        PlannerChild::start(
+        PlannerChild::start_with_command(
             planner_command(None)?,
             &connector,
             Profile::Clone,
             &selected,
-            Default::default(),
+            &Default::default(),
+            None,
         ),
     )
     .await??;
@@ -305,12 +328,13 @@ async fn selective_clone_preserves_nested_partition_routing() -> Result<()> {
     ",
         )
         .await?;
-    let (source_lease, result) = PlannerChild::start(
+    let (source_lease, result) = PlannerChild::start_with_command(
         planner_command(None)?,
         &connector,
         Profile::Clone,
         &["public.events".parse()?],
-        Default::default(),
+        &Default::default(),
+        None,
     )
     .await?;
     assert!(result.actions.prerequisite_table_ids.is_empty());

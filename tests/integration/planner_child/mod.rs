@@ -13,7 +13,7 @@ use tokio::process::Command;
 
 const PLANNER_CHILD_ENV: &str = "PGEX_TEST_PLANNER_CHILD";
 
-fn planner_command(launcher: Option<&Path>) -> Result<Command> {
+pub(super) fn planner_command(launcher: Option<&Path>) -> Result<Command> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(launcher.unwrap_or(&executable));
     if launcher.is_some() {

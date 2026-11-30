@@ -8,6 +8,7 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use pgex::{
+    catalog::planner_child::PLANNER_CHILD_FLAG,
     config::{
         input::{
             CliInput, ConfigInput, ConnectionInput, PostgresSessionInput, PostgresTargetInput,
@@ -39,6 +40,9 @@ Boolean flags accept =true or =false.
 Run pgex --help to see all options."#
 )]
 pub(crate) struct Cli {
+    #[arg(long = PLANNER_CHILD_FLAG, hide = true, exclusive = true)]
+    pub(crate) planner_child: bool,
+
     /// Read settings from a YAML file.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,

@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use pgex::{
     catalog::planner_child::{PlannerChild, Profile},
     connection::Row,
-    snapshot::SnapshotTimeouts,
+    snapshot::{SnapshotOptions, SnapshotTimeouts},
 };
 
 #[tokio::test]
@@ -28,15 +28,19 @@ async fn planner_runs_on_postgres_15_through_19() -> Result<()> {
         )
         .await?;
         for profile in [Profile::SchemaOnly, Profile::Clone] {
-            let (lease, plan) = PlannerChild::start(
+            let (lease, plan) = PlannerChild::start_with_command(
                 planner_command(None)?,
                 &connector,
                 profile,
                 &[],
-                SnapshotTimeouts {
-                    idle_in_transaction_ms: 45_000,
+                &SnapshotOptions {
+                    exporter_timeouts: SnapshotTimeouts {
+                        idle_in_transaction_ms: 45_000,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
+                None,
             )
             .await
             .with_context(|| format!("Plan {profile:?} against postgres:{tag}"))?;
@@ -111,18 +115,25 @@ async fn ordered_plan_and_copy_reader_share_exported_snapshot() -> Result<()> {
         } else {
             Profile::SchemaOnly
         };
-        let (source_lease, result) = PlannerChild::start(
+        let (source_lease, result) = PlannerChild::start_with_command(
             planner_command(launcher.as_deref())?,
             &connector,
             profile,
             &[],
-            Default::default(),
+            &Default::default(),
+            None,
         )
         .await?;
-        assert_eq!(
-            result.actions,
-            archive::stock(&db, source_lease.snapshot_id(), full, &[])?
-        );
+        let (stock_actions, stock_copy_oids) =
+            archive::stock_with_copy_oids(&db, source_lease.snapshot_id(), full, &[])?;
+        assert_eq!(result.actions, stock_actions);
+        let mut copy_oids: Vec<_> = result
+            .copy_tables
+            .iter()
+            .map(|entry| entry.relation_oid)
+            .collect();
+        copy_oids.sort_unstable();
+        assert_eq!(copy_oids, stock_copy_oids);
         let snapshot_id = sql.quote_literal(source_lease.snapshot_id()).await?;
         sql.batch_execute(&format!(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT {snapshot_id}"
@@ -252,12 +263,13 @@ async fn child_exports_the_snapshot_used_during_discovery() -> Result<()> {
         .batch_execute("BEGIN; LOCK TABLE public.snapshot_anchor IN ACCESS EXCLUSIVE MODE")
         .await?;
     let task = tokio::spawn(async move {
-        PlannerChild::start(
+        PlannerChild::start_with_command(
             planner_command(None)?,
             &connector,
             Profile::Clone,
             &[],
-            Default::default(),
+            &Default::default(),
+            None,
         )
         .await
     });

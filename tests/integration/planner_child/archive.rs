@@ -42,6 +42,15 @@ pub(super) fn stock(
     full: bool,
     tables: &[&str],
 ) -> Result<SchemaPlan> {
+    Ok(stock_with_copy_oids(db, snapshot, full, tables)?.0)
+}
+
+pub(super) fn stock_with_copy_oids(
+    db: &PostgresTestDatabase,
+    snapshot: &str,
+    full: bool,
+    tables: &[&str],
+) -> Result<(SchemaPlan, Vec<u32>)> {
     let binary = std::env::var_os("PGEX_TEST_PG18_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -91,6 +100,7 @@ pub(super) fn stock(
         "expected PG18.7 reference tools"
     );
     let mut plan = SchemaPlan::default();
+    let mut copy_oids = Vec::new();
     let mut section = 2;
     for _ in 0..toc.int()? {
         let id = toc.int()?;
@@ -146,10 +156,12 @@ pub(super) fn stock(
         };
         match section {
             2 => plan.pre_data.push(entry),
+            3 if entry.description == b"TABLE DATA" => copy_oids.push(entry.catalog_oid),
             3 => (),
             4 => plan.post_data.push(entry),
             _ => anyhow::bail!("unexpected section {section}"),
         }
     }
-    Ok(plan)
+    copy_oids.sort_unstable();
+    Ok((plan, copy_oids))
 }
