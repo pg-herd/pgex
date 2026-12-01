@@ -1,0 +1,11 @@
+# Run from the repo root to see the source and destination rows:
+# cargo test --locked --test integration hash_partition_config_example -- --nocapture
+copy_rules:
+  # The shared condition controls DELETE once on the destination root.
+  where: "color = 'blue'"
+  # Each leaf limits only its source COPY to active blue rows.
+  tables:
+    - public.people_0:
+        where: "color = 'blue' AND active"
+    - public.people_1:
+        where: "color = 'blue' AND active"

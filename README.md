@@ -482,6 +482,14 @@ unfinished destination transactions.
 destination rows. Inserts still obey constraints, so duplicate keys can fail the
 transaction. This is an append operation, not an upsert.
 
+Try the [hash partition sync example](examples/hash-partition-sync.yml) against
+two disposable databases. The test reads that file and prints the source rows
+and the destination rows before and after sync.
+
+```sh
+cargo test --locked --test integration hash_partition_config_example -- --nocapture
+```
+
 `--target-truncate` truncates the selected destination tables in one statement
 and commits before COPY workers start. If a foreign key requires a referencing
 table outside that truncate set, PostgreSQL rejects the statement and leaves
