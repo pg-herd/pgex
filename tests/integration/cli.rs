@@ -289,12 +289,16 @@ async fn cli_uses_destination_enum_during_copy() -> Result<()> {
             "CREATE TYPE public.priority AS ENUM ('high', 'low'); {table}"
         ))
         .await?;
+    let source_url = format!(
+        "{}?options=-c%20log_statement%3Dall",
+        source.connection_string
+    );
 
     let run = || {
         let mut command = Command::new(pgex_binary());
         command
             .arg("--source")
-            .arg(&source.connection_string)
+            .arg(&source_url)
             .arg("--ca")
             .arg(source.ca.path())
             .env("PGEX_SOURCE_PASSWORD", &source.password)
@@ -314,6 +318,11 @@ async fn cli_uses_destination_enum_during_copy() -> Result<()> {
         String::from_utf8_lossy(&copied.stderr)
     );
     assert_eq!(copied.stdout, b"Sync complete.\n");
+    let source_log = source.stderr().await?;
+    assert!(
+        !source_log.contains("statement: EXECUTE dumpEnumType("),
+        "{source_log}"
+    );
     let row = target_session
         .client()
         .query_one(

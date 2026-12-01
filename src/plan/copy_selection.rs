@@ -55,11 +55,10 @@ pub fn select_tables_for_sync(
         .filter(|name| !root_copies.contains_key(name))
         .collect();
     catalog.tables.retain(|table| {
-        if table.dump_filter.is_some() {
-            eprintln!("Warning: skipping {} because copying tables with extension dump filters is unsupported", table.name);
-            return false;
-        }
-        !table.partition_root.as_ref().is_some_and(|root| skipped_roots.contains(&root.name))
+        !table
+            .partition_root
+            .as_ref()
+            .is_some_and(|root| skipped_roots.contains(&root.name))
     });
     let partition_parents = planned
         .table_layouts
@@ -113,7 +112,7 @@ fn selected_hash_roots<'a>(
             available_leaves: 0,
             whole_tree_selected,
         });
-        entry.available_leaves += u32::from(table.dump_filter.is_none());
+        entry.available_leaves += 1;
     }
     roots
 }
@@ -201,8 +200,7 @@ mod tests {
             assert_eq!(roots[&root].ancestors, [ancestor.clone()]);
         }
 
-        leaves[1].dump_filter = Some("WHERE id > 0".into());
-        let roots = selected_hash_roots(&leaves, &[]);
+        let roots = selected_hash_roots(&leaves[..1], &[]);
         assert_eq!(roots[&root].available_leaves, 1);
         assert_eq!(roots[&root].root.selected_leaf_count, 2);
     }

@@ -40,6 +40,7 @@ pub struct PostgresTable {
     pub columns: Vec<String>,
     pub copy_filter: Option<Predicate>,
     pub delete_filter: Option<Predicate>,
+    pub dump_filter: Option<String>,
 }
 
 pub enum CopyJob {
@@ -91,6 +92,7 @@ impl From<&SyncTable<'_>> for PostgresTable {
                 .collect(),
             copy_filter: table.copy_filter.cloned(),
             delete_filter: table.delete_filter.cloned(),
+            dump_filter: table.dump_filter.map(str::to_owned),
         }
     }
 }
@@ -136,12 +138,15 @@ impl Target for PostgresTarget {
 
 impl PostgresTarget {
     pub async fn copy_jobs(&self, readers: &SnapshotReaders<'_>, jobs: Vec<CopyJob>) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
         let uses_filters = jobs.iter().any(|job| {
             job.delete_filter().is_some()
                 || job
                     .sources()
                     .iter()
-                    .any(|source| source.copy_filter.is_some())
+                    .any(|source| source.copy_filter.is_some() || source.dump_filter.is_some())
         });
         let parallel_transfers = self.options.workers;
         let reader_limit = readers.connection_limit();

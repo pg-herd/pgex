@@ -65,6 +65,9 @@ pub(super) fn selection(cli: SelectionInput, file: SelectionInput) -> SelectionI
     SelectionInput {
         tables: cli.tables.or(file.tables),
         shared: cli.shared.or(file.shared),
+        ignore_extension_config_dump_filter: cli
+            .ignore_extension_config_dump_filter
+            .or(file.ignore_extension_config_dump_filter),
         table_rules: cli.table_rules.or(file.table_rules),
         table_filters: cli.table_filters.or(file.table_filters),
     }

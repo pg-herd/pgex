@@ -96,8 +96,12 @@ async fn copy_table(
         .copy_filter
         .as_ref()
         .map(|predicate| copy_condition(predicate, source))
-        .transpose()?
-        .map_or_else(String::new, |condition| where_clause(&condition));
+        .transpose()?;
+    let copy_filter = copy_row_clause(
+        &source_relation,
+        table.dump_filter.as_deref(),
+        copy_filter.as_deref(),
+    );
     let copy_out = format!(
         "COPY (SELECT {source_columns} FROM {only}{source_relation}{copy_filter}) TO STDOUT (FORMAT TEXT)"
     );
@@ -134,6 +138,18 @@ pub(super) async fn delete_rows(destination: &Session, job: &CopyJob) -> Result<
         .await
         .context("Delete destination rows")?;
     Ok(())
+}
+
+fn copy_row_clause(relation: &str, dump_filter: Option<&str>, user_filter: Option<&str>) -> String {
+    match (dump_filter, user_filter) {
+        (None, None) => String::new(),
+        (None, Some(filter)) => where_clause(filter),
+        (Some(clause), None) => format!(" {clause}\n"),
+        (Some(clause), Some(filter)) => format!(
+            "{} AND ctid IN (SELECT ctid FROM ONLY {relation} {clause}\n)",
+            where_clause(filter)
+        ),
+    }
 }
 
 pub(super) async fn truncate_tables(destination: &Session, jobs: &[CopyJob]) -> Result<()> {

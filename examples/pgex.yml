@@ -36,6 +36,7 @@ target:
     truncate: false
 
 copy_rules:
+  ignore_extension_config_dump_filter: false
   # Omit tables to sync all discoverable source tables. See all-tables.yml
   # for the table_filters setting that overrides a row condition in that mode.
   tables:

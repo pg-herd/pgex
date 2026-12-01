@@ -15,6 +15,7 @@ use pgex::{
         compiled::TableSelection, compiler::compile_config, loader, snapshot_mode::SnapshotMode,
     },
     connection::Connector,
+    plan::planner::RefreshMode,
     snapshot::{SnapshotOptions, SourceReadMode},
     targets::{PostgresTarget, PostgresTargetOptions},
 };
@@ -76,10 +77,18 @@ async fn main() -> Result<()> {
         SnapshotMode::Shared => SourceReadMode::SharedSnapshot,
         SnapshotMode::PerStatement => SourceReadMode::ReadCommitted,
     };
+    let refresh = if config.target.transfer.truncate {
+        RefreshMode::Truncate
+    } else if config.target.transfer.skip_delete {
+        RefreshMode::Append
+    } else {
+        RefreshMode::Delete
+    };
     let job = SyncJob::new(
         target,
         config.source.selection.filters,
         config.target.delete_filters,
+        refresh,
     );
     let runner = JobRunner::new(connector);
     runner

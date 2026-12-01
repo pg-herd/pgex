@@ -121,6 +121,9 @@ fn compile_source_filters(
         shared,
         table_rules,
         table_filters,
+        ignore_extension_config_dump_filter: selection
+            .ignore_extension_config_dump_filter
+            .unwrap_or_default(),
     })
 }
 
