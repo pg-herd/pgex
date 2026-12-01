@@ -25,6 +25,7 @@ pub(super) struct Document {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Source {
+    pub lock_wait_timeout_ms: Option<u32>,
     pub connection: Connection,
     pub session: SourceSession,
     pub snapshot: Snapshot,

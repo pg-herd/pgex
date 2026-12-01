@@ -26,6 +26,7 @@ fn applies_explicit_values_including_false_and_zero_then_fills_defaults() {
     file.source.connection.password = Some("file_password".into());
     file.source.connection.ca_file = Some("ca.pem".into());
     file.source.session.row_security_off = Some(true);
+    file.source.lock_wait_timeout_ms = Some(2_000);
     file.source.snapshot.reader_timeouts.transaction_ms = Some(500);
     file.source.snapshot.reader_timeouts.idle_in_transaction_ms = Some(300);
     file.source.snapshot.reader_connection_limit = NonZeroUsize::new(2);
@@ -38,6 +39,7 @@ fn applies_explicit_values_including_false_and_zero_then_fills_defaults() {
     cli.source.connection.url = Some("postgresql://url_user@cli/app".into());
     cli.source.connection.password = Some("cli_password".into());
     cli.source.session.row_security_off = Some(false);
+    cli.source.lock_wait_timeout_ms = Some(0);
     cli.source.snapshot.reader_timeouts.transaction_ms = Some(0);
     cli.target.session.replica_role = Some(false);
     cli.target.transfer.skip_delete = Some(false);
@@ -67,6 +69,7 @@ fn applies_explicit_values_including_false_and_zero_then_fills_defaults() {
     );
     assert_eq!(compiled.target.connection.url, "postgresql://target/app");
     assert!(!compiled.source.session.row_security_off);
+    assert!(compiled.source.lock_wait_timeout_ms.is_none());
     assert_eq!(compiled.source.snapshot.mode, SnapshotMode::Shared);
     assert_eq!(compiled.source.snapshot.reader_connection_limit.get(), 2);
     assert_eq!(

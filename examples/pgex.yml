@@ -1,5 +1,6 @@
 # Run with pgex --config examples/pgex.yml after setting the connection URLs.
 source:
+  lock_wait_timeout_ms: 0
   connection:
     url: "postgresql://source.example.com/app"
     user: sync_user

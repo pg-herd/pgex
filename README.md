@@ -441,14 +441,17 @@ YAML parameter values used only by tables omitted through `--tables` may stay in
 ### Snapshots and locks
 
 The default `shared` snapshot reads all source tables from one point in time.
-With `per-statement`, each source COPY sees its own snapshot; different tables can
-reflect different commits on a changing source. The parent holds no locks on the
-selected tables. A drop before COPY can fail the job. A truncate or table rewrite
-before the worker acquires its lock can make a table appear empty even under an
-earlier snapshot.
+With `per-statement`, each source COPY sees its own snapshot and different tables
+can reflect different commits. The planner child discovers the source tables
+with pg_dump and holds their `ACCESS SHARE` locks through COPY.
+
+Set `--source-lock-wait-timeout-ms` or `source.lock_wait_timeout_ms` to bound
+each lock wait throughout source schema discovery. PostgreSQL applies the limit
+to each lock request, including locks needed by later catalog queries.
+The default `0` disables this timeout.
 
 Before a worker changes the destination for a table, it requests `ACCESS SHARE
-NOWAIT` on that source table and its descendants. If conflicting DDL is already
+NOWAIT` on the same source relations that COPY reads. If conflicting DDL is already
 queued, pgex reports the table and fails the job. Once acquired, the lock lasts
 until the worker’s source transaction ends.
 
@@ -547,6 +550,7 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 | `--source-snapshot MODE` | `source.snapshot.mode` | `shared`; accepts `shared` or `per-statement`. |
 | `--source-reader-limit N` | `source.snapshot.reader_connection_limit` | `8`; positive maximum number of concurrent source readers. |
 | `--source-row-security-off[=BOOL]` | `source.session.row_security_off` | `false`; fail statements subject to row security. |
+| `--source-lock-wait-timeout-ms N` | `source.lock_wait_timeout_ms` | `0`; maximum wait for each source lock during discovery. |
 | `--client-connection-check-interval-ms N` | `source.snapshot.client_connection_check_interval_ms` | `1000`; disconnect-check interval, 0 disables it. |
 | `--source-exporter-transaction-timeout-ms N` | `source.snapshot.exporter_timeouts.transaction_ms` | `0`; source coordinator transaction lifetime. Requires PostgreSQL 17+ when nonzero. |
 | `--source-exporter-idle-in-transaction-timeout-ms N` | `source.snapshot.exporter_timeouts.idle_in_transaction_ms` | `0`; source coordinator session's idle time inside its transaction. |

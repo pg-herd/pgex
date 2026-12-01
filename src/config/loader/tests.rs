@@ -31,6 +31,7 @@ async fn loads_legacy_selection_and_delete_filters_and_preserves_explicit_settin
         Some(Path::new("ca.pem"))
     );
     assert_eq!(settings.source.session.row_security_off, Some(false));
+    assert_eq!(settings.source.lock_wait_timeout_ms, Some(1000));
     assert_eq!(
         settings.source.snapshot.mode,
         Some(SnapshotMode::PerStatement)
@@ -250,6 +251,9 @@ fn rejects_invalid_file_settings_with_their_paths() {
 
     let error = parse_error("source: {selection: {tables: [orders]}}");
     assert!(error.contains("source.selection.tables[0]"), "{error}");
+
+    let error = parse_error("source: {lock_wait_timeout_ms: 2147483648}");
+    assert!(error.contains("source.lock_wait_timeout_ms"), "{error}");
 
     let error = parse_error("source: {snapshot: {reader_timeouts: {transaction_ms: 2147483648}}}");
     assert!(

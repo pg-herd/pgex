@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroU32};
 
 use anyhow::{Result, ensure};
 
@@ -57,6 +57,11 @@ pub fn compile_config(cli: CliInput, file: Option<FileConfig>) -> Result<Compile
 
     Ok(CompiledConfig {
         source: SourceConfig {
+            lock_wait_timeout_ms: cli
+                .source
+                .lock_wait_timeout_ms
+                .or(file.source.lock_wait_timeout_ms)
+                .and_then(NonZeroU32::new),
             connection: source_connection,
             session: merge::source_session(cli.source.session, file.source.session),
             snapshot: merge::snapshot(cli.source.snapshot, file.source.snapshot),

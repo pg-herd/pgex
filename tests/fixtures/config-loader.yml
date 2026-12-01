@@ -1,4 +1,5 @@
 source:
+  lock_wait_timeout_ms: 1000
   connection:
     url: "postgresql://source/app"
     user: sync_user

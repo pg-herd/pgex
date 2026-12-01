@@ -289,7 +289,7 @@ fn snapshot_disconnect_check_interval_must_fit_a_nonnegative_postgresql_integer(
 }
 
 #[test]
-fn source_snapshot_timeouts_preserve_absence_and_explicit_zero() {
+fn source_timeouts_preserve_absence_and_explicit_zero() {
     let args = [
         "pgex",
         "--source",
@@ -299,15 +299,17 @@ fn source_snapshot_timeouts_preserve_absence_and_explicit_zero() {
     ];
     let timeouts = |cli: Cli| {
         [
+            cli.source_lock_wait_timeout_ms,
             cli.source_exporter_transaction_timeout_ms,
             cli.source_exporter_idle_in_transaction_timeout_ms,
             cli.source_reader_transaction_timeout_ms,
             cli.source_reader_idle_in_transaction_timeout_ms,
         ]
     };
-    assert_eq!(timeouts(Cli::try_parse_from(args).unwrap()), [None; 4]);
+    assert_eq!(timeouts(Cli::try_parse_from(args).unwrap()), [None; 5]);
 
     let flags = [
+        "--source-lock-wait-timeout-ms=0",
         "--source-exporter-transaction-timeout-ms=900000",
         "--source-exporter-idle-in-transaction-timeout-ms=800000",
         "--source-reader-transaction-timeout-ms=120000",
@@ -316,13 +318,20 @@ fn source_snapshot_timeouts_preserve_absence_and_explicit_zero() {
     let cli = Cli::try_parse_from(args.into_iter().chain(flags)).unwrap();
     assert_eq!(
         timeouts(cli),
-        [Some(900_000), Some(800_000), Some(120_000), Some(0)]
+        [
+            Some(0),
+            Some(900_000),
+            Some(800_000),
+            Some(120_000),
+            Some(0)
+        ]
     );
 }
 
 #[test]
-fn source_snapshot_timeouts_must_fit_postgresql_milliseconds() {
+fn source_timeouts_must_fit_postgresql_milliseconds() {
     for option in [
+        "--source-lock-wait-timeout-ms",
         "--source-exporter-transaction-timeout-ms",
         "--source-exporter-idle-in-transaction-timeout-ms",
         "--source-reader-transaction-timeout-ms",

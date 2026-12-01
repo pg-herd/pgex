@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
                 reader_timeouts: config.source.snapshot.reader_timeouts,
             },
             read_mode,
+            config.source.lock_wait_timeout_ms,
         )
         .await?;
     let mut stdout = io::stdout();

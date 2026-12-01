@@ -183,6 +183,10 @@ pub(crate) struct Cli {
     )]
     source_reader_limit: Option<NonZeroUsize>,
 
+    /// Maximum wait per discovery lock (ms). Zero disables it.
+    #[arg(hide_short_help = true, long, value_name = "MS", help_heading = "Timeouts", value_parser = clap::value_parser!(u32).range(..=i64::from(i32::MAX)))]
+    source_lock_wait_timeout_ms: Option<u32>,
+
     /// Source lock transaction timeout in milliseconds (PostgreSQL 17+).
     #[arg(hide_short_help = true, long, value_name = "MS", help_heading = "Timeouts", value_parser = clap::value_parser!(u32).range(..=i64::from(i32::MAX)))]
     source_exporter_transaction_timeout_ms: Option<u32>,
@@ -223,6 +227,7 @@ impl Cli {
             input: CliInput {
                 settings: ConfigInput {
                     source: SourceInput {
+                        lock_wait_timeout_ms: self.source_lock_wait_timeout_ms,
                         connection: ConnectionInput {
                             url: self.source,
                             user: self.source_user,

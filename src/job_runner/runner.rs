@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use anyhow::Result;
 
 use pgex::{
@@ -25,10 +27,16 @@ impl JobRunner {
         selected: &[QualifiedTable],
         options: SnapshotOptions,
         read_mode: SourceReadMode,
+        lock_wait_timeout_ms: Option<NonZeroU32>,
     ) -> Result<()> {
-        let (mut source_lease, planned) =
-            PlannerChild::start(&self.source, Profile::TablesOnly, selected, &options, None)
-                .await?;
+        let (mut source_lease, planned) = PlannerChild::start(
+            &self.source,
+            Profile::TablesOnly,
+            selected,
+            &options,
+            lock_wait_timeout_ms,
+        )
+        .await?;
         let catalog = match planned
             .validate_selected_tables(selected)
             .and_then(|()| select_tables_for_sync(&planned, selected))

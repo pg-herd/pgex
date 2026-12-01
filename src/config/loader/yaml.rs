@@ -73,6 +73,10 @@ fn file_settings(document: schema::Document, path: &Path) -> Result<ConfigInput>
 
     Ok(ConfigInput {
         source: SourceInput {
+            lock_wait_timeout_ms: milliseconds(
+                source.lock_wait_timeout_ms,
+                "source.lock_wait_timeout_ms",
+            )?,
             connection: connection(source.connection, "source.connection.url")?,
             session: SourceSessionInput {
                 row_security_off: source.session.row_security_off,

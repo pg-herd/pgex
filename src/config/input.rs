@@ -29,6 +29,7 @@ pub struct ConfigInput {
 
 #[derive(Default)]
 pub struct SourceInput {
+    pub lock_wait_timeout_ms: Option<u32>,
     pub connection: ConnectionInput,
     pub session: SourceSessionInput,
     pub snapshot: SnapshotInput,

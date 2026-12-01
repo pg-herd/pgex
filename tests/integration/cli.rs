@@ -436,53 +436,112 @@ async fn cli_names_the_supplied_table_when_its_schema_is_missing() -> Result<()>
 #[tokio::test]
 async fn omitted_table_list_locks_discovered_tables_but_explicit_list_only_locks_selected_tables()
 -> Result<()> {
-    let database = PostgresTestDatabase::start().await?;
-    let blocker = database.connector().await?.connect().await?;
-    blocker
-        .client()
-        .batch_execute(
-            "CREATE SCHEMA audit;
-             CREATE TABLE audit.documents (company_id bigint);
-             CREATE TABLE public.events (company_id bigint);",
-        )
-        .await?;
+    let (source, mut target) =
+        tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
+    let blocker = source.connector().await?.connect().await?;
+    let destination = target.connector().await?.connect().await?;
+    let schema = "CREATE SCHEMA audit;
+                  CREATE TABLE audit.documents (company_id bigint);
+                  CREATE TABLE public.events (company_id bigint)";
+    for (session, value) in [(&blocker, 1), (&destination, -1)] {
+        session.client().batch_execute(schema).await?;
+        session
+            .client()
+            .batch_execute(&format!(
+                "INSERT INTO audit.documents VALUES ({value});
+                 INSERT INTO public.events VALUES ({value})"
+            ))
+            .await?;
+    }
     blocker
         .client()
         .batch_execute("BEGIN; LOCK TABLE audit.documents IN ACCESS EXCLUSIVE MODE")
         .await?;
 
+    let config = tempfile::NamedTempFile::new()?;
+    tokio::fs::write(config.path(), "source:\n  lock_wait_timeout_ms: 1000\n").await?;
+    target
+        .connection_string
+        .push_str("?options=-c%20log_statement%3Dall");
     let run = || {
         let mut command = Command::new(pgex_binary());
         command
             .kill_on_drop(true)
             .arg("--source")
-            .arg(&database.connection_string)
+            .arg(&source.connection_string)
             .arg("--ca")
-            .arg(database.ca.path())
-            .env("PGEX_SOURCE_PASSWORD", &database.password)
+            .arg(source.ca.path())
+            .env("PGEX_SOURCE_PASSWORD", &source.password)
             .arg("--target")
-            .arg(&database.connection_string)
+            .arg(&target.connection_string)
             .arg("--target-ca")
-            .arg(database.ca.path())
-            .env("PGEX_TARGET_PASSWORD", &database.password);
+            .arg(target.ca.path())
+            .env("PGEX_TARGET_PASSWORD", &target.password);
         command
     };
 
-    let explicit = run().args(["--tables", "public.events"]).output().await?;
-    let discovered = tokio::time::timeout(std::time::Duration::from_secs(5), run().output()).await;
+    let deadline = std::time::Duration::from_secs(10);
+    let blocked_cli = tokio::time::timeout(
+        deadline,
+        run()
+            .args(["--source-lock-wait-timeout-ms", "1000"])
+            .output(),
+    )
+    .await??;
+    let blocked_yaml =
+        tokio::time::timeout(deadline, run().arg("--config").arg(config.path()).output()).await??;
+    for blocked in [blocked_cli, blocked_yaml] {
+        assert!(!blocked.status.success());
+        let error = String::from_utf8_lossy(&blocked.stderr);
+        assert!(error.contains("due to lock timeout"), "{error}");
+        assert!(
+            error.contains("Query was: LOCK TABLE audit.documents"),
+            "{error}"
+        );
+    }
+    let log = target.stderr().await?;
     assert!(
-        discovered.is_err(),
-        "Discovery should wait for the table lock"
+        !["DELETE FROM", "TRUNCATE ", "COPY "]
+            .iter()
+            .any(|statement| log.contains(statement)),
+        "{log}"
     );
+    let read_rows = async || {
+        destination
+            .client()
+            .query_one(
+                "SELECT ARRAY(TABLE audit.documents), ARRAY(TABLE public.events)",
+                &[],
+            )
+            .await
+    };
+    let row = read_rows().await?;
+    assert_eq!(row.try_get::<Vec<i64>, _>(0)?, [-1]);
+    assert_eq!(row.try_get::<Vec<i64>, _>(1)?, [-1]);
+
+    let explicit = tokio::time::timeout(
+        deadline,
+        run()
+            .args([
+                "--tables",
+                "public.events",
+                "--source-lock-wait-timeout-ms",
+                "1000",
+            ])
+            .output(),
+    )
+    .await??;
     blocker.client().batch_execute("ROLLBACK").await?;
     blocker.close().await;
-
     assert!(
         explicit.status.success(),
         "{}",
         String::from_utf8_lossy(&explicit.stderr)
     );
     assert_eq!(explicit.stdout, b"Sync complete.\n");
+    let row = read_rows().await?;
+    assert_eq!(row.try_get::<Vec<i64>, _>(0)?, [-1]);
+    assert_eq!(row.try_get::<Vec<i64>, _>(1)?, [1]);
     Ok(())
 }
 

@@ -13,6 +13,7 @@ pub struct CompiledConfig {
 }
 
 pub struct SourceConfig {
+    pub lock_wait_timeout_ms: Option<NonZeroU32>,
     pub connection: ConnectionConfig,
     pub session: SourceSessionSettings,
     pub snapshot: SnapshotSettings,
