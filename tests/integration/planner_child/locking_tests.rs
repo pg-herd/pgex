@@ -479,3 +479,50 @@ async fn ddl_queued_behind_schema_child_waits_for_explicit_release() -> Result<(
     );
     source_lease.finish().await
 }
+
+#[tokio::test]
+async fn extension_configuration_copy_table_stays_locked_until_finish() -> Result<()> {
+    let db = PostgresTestDatabase::start_pg18().await?;
+    let connector = db.connector().await?;
+    let observer = connector.connect().await?;
+    let sql = observer.client();
+    sql.batch_execute(
+        "CREATE TABLE settings(id int);
+        CREATE TABLE unrelated_settings(id int);
+        ALTER EXTENSION plpgsql ADD TABLE settings;
+        ALTER EXTENSION plpgsql ADD TABLE unrelated_settings;
+        UPDATE pg_extension
+        SET extconfig=ARRAY['settings'::regclass::oid, 'unrelated_settings'::regclass::oid],
+            extcondition=ARRAY['WHERE id>0', '']
+        WHERE extname='plpgsql'",
+    )
+    .await?;
+    let (lease, plan) = PlannerChild::start_with_command(
+        planner_command(None)?,
+        &connector,
+        Profile::TablesOnly,
+        &["public.settings".parse()?],
+        &Default::default(),
+        None,
+    )
+    .await?;
+    let catalog = plan.copy_catalog()?;
+    assert_eq!(catalog.tables.len(), 1);
+    assert_eq!(catalog.tables[0].name.table(), "settings");
+    assert_eq!(catalog.tables[0].dump_filter.as_deref(), Some("WHERE id>0"));
+    sql.batch_execute(
+        "BEGIN; LOCK TABLE unrelated_settings IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK",
+    )
+    .await?;
+    let result = sql
+        .batch_execute("BEGIN; LOCK TABLE settings IN ACCESS EXCLUSIVE MODE NOWAIT")
+        .await;
+    sql.batch_execute("ROLLBACK").await?;
+    lease.finish().await?;
+    let error =
+        result.expect_err("Acquired an exclusive lock after the settings COPY job was handed off");
+    assert_eq!(crate::postgres::sql_state(&error).as_deref(), Some("55P03"));
+    sql.batch_execute("BEGIN; LOCK TABLE settings IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK")
+        .await?;
+    Ok(())
+}

@@ -29,6 +29,41 @@ typedef struct {
 
 extern int pgex_restore_pass(TocEntry *te);
 
+static void lock_extension_configuration_tables(Archive *fout,
+                                                const SimpleOidList *selection,
+                                                bool has_selection)
+{
+    if (has_selection && selection->head == NULL)
+        return;
+
+    PGresult *tables = ExecuteSqlQuery(fout,
+        "SELECT c.oid, n.nspname, c.relname, c.relpersistence "
+        "FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relkind = 'r' AND EXISTS ("
+        "SELECT 1 FROM pg_catalog.pg_extension e WHERE c.oid = ANY (e.extconfig)) "
+        "ORDER BY c.oid", PGRES_TUPLES_OK);
+    PQExpBuffer locks = createPQExpBuffer();
+    for (int i = 0; i < PQntuples(tables); i++) {
+        Oid oid = atooid(PQgetvalue(tables, i, 0));
+        if (has_selection && !simple_oid_list_member(selection, oid))
+            continue;
+        if (fout->dopt->no_unlogged_table_data &&
+            PQgetvalue(tables, i, 3)[0] == RELPERSISTENCE_UNLOGGED)
+            continue;
+        const char *name = fmtQualifiedId(PQgetvalue(tables, i, 1),
+                                          PQgetvalue(tables, i, 2));
+        appendPQExpBuffer(locks, "%sONLY %s",
+                          locks->len == 0 ? "LOCK TABLE " : ", ", name);
+    }
+    if (locks->len != 0) {
+        appendPQExpBufferStr(locks, " IN ACCESS SHARE MODE");
+        ExecuteSqlStatement(fout, locks->data);
+    }
+    destroyPQExpBuffer(locks);
+    PQclear(tables);
+}
+
 static void emit_entry(PgexReceiveEntry receive, void *context, const TocEntry *te, int section)
 {
     PgexPlanEntry entry = {
@@ -216,6 +251,9 @@ void pgex_discover_and_plan_schema(const PgexSettings *settings, PGconn *connect
         simple_string_list_destroy(&patterns);
     }
     collectRoleNames(fout);
+    /* pg_dump adds extension configuration data after its initial lock batch. */
+    if (dopt.dumpData)
+        lock_extension_configuration_tables(fout, selection, settings->selected_count > 0);
     int numTables, numObjs;
     TableInfo *tables = getSchemaData(fout, &numTables);
     if (dopt.dumpData)
