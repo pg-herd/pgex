@@ -255,6 +255,16 @@ fn rejects_invalid_file_settings_with_their_paths() {
     let error = parse_error("source: {lock_wait_timeout_ms: 2147483648}");
     assert!(error.contains("source.lock_wait_timeout_ms"), "{error}");
 
+    let error = parse_error(&format!(
+        "source: {{snapshot: {{reader_connection_limit: {}}}}}",
+        tokio::sync::Semaphore::MAX_PERMITS + 1
+    ));
+    assert!(
+        error.contains("source.snapshot.reader_connection_limit"),
+        "{error}"
+    );
+    assert!(error.contains("must be at most"), "{error}");
+
     let error = parse_error("source: {snapshot: {reader_timeouts: {transaction_ms: 2147483648}}}");
     assert!(
         error.contains("source.snapshot.reader_timeouts.transaction_ms"),

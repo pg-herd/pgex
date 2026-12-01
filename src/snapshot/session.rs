@@ -1,14 +1,14 @@
 use std::{future::Future, num::NonZeroUsize, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use tokio::sync::{Semaphore, watch};
 
 use crate::connection::{Connector, Session};
 
 use super::{
-    SnapshotOptions,
     error::SnapshotScopeError,
-    transaction::{SnapshotTimeouts, SourceReadMode, begin_read_transaction},
+    options::SnapshotOptions,
+    transaction::{SnapshotTimeouts, SourceReadMode, with_read_transaction},
 };
 
 pub struct SnapshotReaders<'scope> {
@@ -34,8 +34,6 @@ pub async fn with_source_readers<T, E>(
     source_lost: impl Future<Output = anyhow::Error>,
     work: impl for<'scope> AsyncFnOnce(SnapshotReaders<'scope>) -> Result<T, E>,
 ) -> Result<T, SnapshotScopeError<E>> {
-    validate_reader_connection_limit(options.reader_connection_limit)
-        .map_err(SnapshotScopeError::Setup)?;
     let (source_disconnected, _) = watch::channel(());
     let readers = SnapshotReaders::new(source.clone(), key, options, &source_disconnected);
     let work = work(readers);
@@ -53,15 +51,6 @@ pub async fn with_source_readers<T, E>(
     }
 }
 
-pub(super) fn validate_reader_connection_limit(limit: NonZeroUsize) -> Result<()> {
-    ensure!(
-        limit.get() <= Semaphore::MAX_PERMITS,
-        "Source reader connection limit exceeds {}",
-        Semaphore::MAX_PERMITS
-    );
-    Ok(())
-}
-
 impl<'scope> SnapshotReaders<'scope> {
     fn new(
         source: Connector,
@@ -74,7 +63,7 @@ impl<'scope> SnapshotReaders<'scope> {
                 source,
                 key,
                 client_connection_check_interval_ms: options.client_connection_check_interval_ms,
-                connection_limit: options.reader_connection_limit,
+                connection_limit: options.reader_connection_limit.as_nonzero(),
                 reader_slots: Semaphore::new(options.reader_connection_limit.get()),
                 row_security_off: options.row_security_off,
                 timeouts: options.reader_timeouts,
@@ -127,60 +116,35 @@ impl SnapshotReadSessions {
             .connect()
             .await
             .map_err(SnapshotScopeError::Setup)?;
-        let result = self.read_on(&reader, work).await;
-        reader.close().await;
-        result
-    }
-
-    async fn read_on<T, E>(
-        &self,
-        reader: &Session,
-        work: impl AsyncFnOnce(&Session) -> Result<T, E>,
-    ) -> Result<T, SnapshotScopeError<E>> {
         let mode = if self.key.is_some() {
             SourceReadMode::SharedSnapshot
         } else {
             SourceReadMode::ReadCommitted
         };
-        begin_read_transaction(
+        with_read_transaction(
             reader,
             self.client_connection_check_interval_ms,
             self.timeouts,
             mode,
+            async |reader| {
+                if let Some(key) = &self.key {
+                    // PostgreSQL requires a string literal for SET TRANSACTION SNAPSHOT.
+                    let key_literal = reader
+                        .client()
+                        .quote_literal(key)
+                        .await
+                        .context("Quote source snapshot key")
+                        .map_err(SnapshotScopeError::Setup)?;
+                    reader
+                        .client()
+                        .batch_execute(&format!("SET TRANSACTION SNAPSHOT {key_literal}"))
+                        .await
+                        .context("Import source snapshot")
+                        .map_err(SnapshotScopeError::Setup)?;
+                }
+                work(reader).await.map_err(SnapshotScopeError::Work)
+            },
         )
         .await
-        .map_err(SnapshotScopeError::Setup)?;
-        let result = async {
-            if let Some(key) = &self.key {
-                // PostgreSQL requires a string literal for SET TRANSACTION SNAPSHOT.
-                let key_literal = reader
-                    .client()
-                    .quote_literal(key)
-                    .await
-                    .context("Quote source snapshot key")
-                    .map_err(SnapshotScopeError::Setup)?;
-                reader
-                    .client()
-                    .batch_execute(&format!("SET TRANSACTION SNAPSHOT {key_literal}"))
-                    .await
-                    .context("Import source snapshot")
-                    .map_err(SnapshotScopeError::Setup)?;
-            }
-            work(reader).await.map_err(SnapshotScopeError::Work)
-        }
-        .await;
-        let Err(error) = reader
-            .client()
-            .batch_execute("ROLLBACK")
-            .await
-            .context("Roll back source reader")
-        else {
-            return result;
-        };
-
-        Err(SnapshotScopeError::Rollback {
-            error,
-            prior_failure: result.err().map(Box::new),
-        })
     }
 }

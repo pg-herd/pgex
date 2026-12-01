@@ -5,6 +5,7 @@ use std::{
 
 use crate::{
     predicate::{parameters::validation::ParameterInput, parser::ParsedPredicate},
+    snapshot::ReaderConnectionLimit,
     table::QualifiedTable,
 };
 
@@ -53,7 +54,7 @@ pub struct SourceSessionInput {
 #[derive(Default)]
 pub struct SnapshotInput {
     pub mode: Option<SnapshotMode>,
-    pub reader_connection_limit: Option<NonZeroUsize>,
+    pub reader_connection_limit: Option<ReaderConnectionLimit>,
     pub client_connection_check_interval_ms: Option<u32>,
     pub exporter_timeouts: TimeoutInput,
     pub reader_timeouts: TimeoutInput,

@@ -3,7 +3,11 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{predicate::Predicate, snapshot::SnapshotTimeouts, table::QualifiedTable};
+use crate::{
+    predicate::Predicate,
+    snapshot::{ReaderConnectionLimit, SnapshotTimeouts},
+    table::QualifiedTable,
+};
 
 use super::snapshot_mode::SnapshotMode;
 
@@ -34,7 +38,7 @@ pub struct SourceSessionSettings {
 
 pub struct SnapshotSettings {
     pub mode: SnapshotMode,
-    pub reader_connection_limit: NonZeroUsize,
+    pub reader_connection_limit: ReaderConnectionLimit,
     pub client_connection_check_interval_ms: u32,
     pub exporter_timeouts: SnapshotTimeouts,
     pub reader_timeouts: SnapshotTimeouts,

@@ -22,6 +22,7 @@ use pgex::{
         parameters::validation::{ParameterInput, ParameterOrigin},
         parser::{is_parameter_name, parse_predicate},
     },
+    snapshot::ReaderConnectionLimit,
     table::QualifiedTable,
 };
 
@@ -181,7 +182,7 @@ pub(crate) struct Cli {
         value_name = "COUNT",
         help_heading = "Snapshot"
     )]
-    source_reader_limit: Option<NonZeroUsize>,
+    source_reader_limit: Option<ReaderConnectionLimit>,
 
     /// Maximum wait per discovery lock (ms). Zero disables it.
     #[arg(hide_short_help = true, long, value_name = "MS", help_heading = "Timeouts", value_parser = clap::value_parser!(u32).range(..=i64::from(i32::MAX)))]

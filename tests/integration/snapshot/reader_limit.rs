@@ -1,8 +1,8 @@
 use pgex::connection::Row;
-use std::{future::poll_fn, num::NonZeroUsize, task::Poll};
+use std::{future::poll_fn, task::Poll};
 
 use anyhow::{Result, ensure};
-use pgex::snapshot::{SnapshotOptions, SourceReadMode::SharedSnapshot};
+use pgex::snapshot::{ReaderConnectionLimit, SnapshotOptions, SourceReadMode::SharedSnapshot};
 use tokio::sync::oneshot;
 
 use super::with_snapshot_database;
@@ -13,7 +13,7 @@ async fn waits_for_a_source_reader_slot_and_releases_it_after_cancellation() -> 
         snapshots
             .with_snapshot(
                 SnapshotOptions {
-                    reader_connection_limit: NonZeroUsize::MIN,
+                    reader_connection_limit: ReaderConnectionLimit::MIN,
                     ..SnapshotOptions::default()
                 },
                 SharedSnapshot,

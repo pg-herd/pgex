@@ -1,7 +1,4 @@
-use crate::{
-    connection::{Connector, Row, Session},
-    snapshot::export_snapshot,
-};
+use crate::connection::{Connector, Row, Session};
 
 use anyhow::{Context, Result, ensure};
 use pg_dump_planner::{Profile, TransactionOptions};
@@ -167,4 +164,13 @@ async fn prepare_plan(requests: &mut Receiver) -> Result<(Session, FinishedPlan)
         actions_ready,
     };
     Ok((source, finished_plan))
+}
+
+async fn export_snapshot(source: &Session) -> Result<String> {
+    let row = source
+        .client()
+        .query_one("SELECT pg_catalog.pg_export_snapshot()", &[])
+        .await
+        .context("Export source snapshot")?;
+    row.try_get(0).context("Read exported snapshot key")
 }

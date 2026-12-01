@@ -181,19 +181,22 @@ fn rejects_the_removed_destination_validation_option() {
 }
 
 #[test]
-fn source_reader_limit_rejects_zero() {
-    let error = Cli::try_parse_from([
-        "pgex",
-        "--source",
-        "dbname=source",
-        "--target",
-        "dbname=target",
-        "--source-reader-limit",
-        "0",
-    ])
-    .err()
-    .unwrap();
-    assert_eq!(error.kind(), ErrorKind::ValueValidation);
+fn source_reader_limit_rejects_zero_and_counts_above_capacity() {
+    let above_capacity = (tokio::sync::Semaphore::MAX_PERMITS + 1).to_string();
+    for count in ["0", &above_capacity] {
+        let error = Cli::try_parse_from([
+            "pgex",
+            "--source",
+            "dbname=source",
+            "--target",
+            "dbname=target",
+            "--source-reader-limit",
+            count,
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
 }
 
 #[test]

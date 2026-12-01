@@ -10,6 +10,7 @@ use crate::{
         PostgresTransferInput, SnapshotInput, SourceInput, SourceSessionInput, TimeoutInput,
     },
     predicate::parameters::validation::{ParameterInput, ParameterOrigin},
+    snapshot::ReaderConnectionLimit,
 };
 
 /// Reads a YAML config and parses every predicate before handing it to the compiler.
@@ -122,7 +123,11 @@ fn connection(input: schema::Connection, field: &str) -> Result<ConnectionInput>
 fn snapshot(input: schema::Snapshot) -> Result<SnapshotInput> {
     Ok(SnapshotInput {
         mode: input.mode,
-        reader_connection_limit: input.reader_connection_limit,
+        reader_connection_limit: input
+            .reader_connection_limit
+            .map(ReaderConnectionLimit::new)
+            .transpose()
+            .context("source.snapshot.reader_connection_limit")?,
         client_connection_check_interval_ms: milliseconds(
             input.client_connection_check_interval_ms,
             "source.snapshot.client_connection_check_interval_ms",

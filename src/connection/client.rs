@@ -85,7 +85,8 @@ impl Client {
             .await?
             .1)
     }
-    pub(crate) async fn wait_for_disconnect(&self) -> anyhow::Error {
+    /// Monitor an idle session until PostgreSQL disconnects it.
+    pub async fn wait_for_disconnect(&self) -> anyhow::Error {
         let mut connection = self.connection.lock().await;
         match connection.as_mut() {
             Some(connection) => connection.wait_for_disconnect().await.into(),

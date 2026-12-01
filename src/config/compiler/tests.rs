@@ -29,7 +29,7 @@ fn applies_explicit_values_including_false_and_zero_then_fills_defaults() {
     file.source.lock_wait_timeout_ms = Some(2_000);
     file.source.snapshot.reader_timeouts.transaction_ms = Some(500);
     file.source.snapshot.reader_timeouts.idle_in_transaction_ms = Some(300);
-    file.source.snapshot.reader_connection_limit = NonZeroUsize::new(2);
+    file.source.snapshot.reader_connection_limit = Some("2".parse().unwrap());
     file.target.session.row_security_off = Some(true);
     file.target.session.replica_role = Some(true);
     file.target.transfer.skip_delete = Some(true);
