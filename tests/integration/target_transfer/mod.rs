@@ -1,5 +1,6 @@
 mod copy_cleanup_tests;
 mod copy_job_tests;
+mod discovery_tests;
 mod hash_partition_config_tests;
 mod partition_tests;
 mod refresh_mode_tests;
