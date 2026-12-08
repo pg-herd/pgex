@@ -49,16 +49,18 @@ pub(super) async fn prepare_hash_partition_copies(
     {
         if (plan.selected_table_oids.is_empty()
             || plan.selected_table_oids.contains(&member.relation_oid))
-            && let Some(root) = hash_ancestor(member, &members, &hash_tables)?
+            && let Some((root, copy_to_partition_root)) =
+                hash_ancestor(member, &members, &hash_tables)?
         {
-            roots.insert(member.relation_oid, root);
+            roots.insert(member.relation_oid, (root, copy_to_partition_root));
             *selected_leaf_counts.entry(root).or_insert(0_u32) += 1;
         }
     }
     for entry in &mut plan.copy_tables {
-        if let Some(root) = roots.get(&entry.relation_oid) {
+        if let Some((root, copy_to_partition_root)) = roots.get(&entry.relation_oid) {
             let table = members[root];
             entry.partition_root = Some(SourcePartitionRoot {
+                copy_to_partition_root: *copy_to_partition_root,
                 selected_leaf_count: selected_leaf_counts[root],
                 schema: table.schema.clone(),
                 name: table.name.clone(),
@@ -72,8 +74,9 @@ fn hash_ancestor(
     member: &PartitionMember,
     members: &HashMap<u32, &PartitionMember>,
     hash_tables: &HashSet<u32>,
-) -> Result<Option<u32>> {
+) -> Result<Option<(u32, bool)>> {
     let mut root = None;
+    let mut copy_to_partition_root = false;
     let mut parent = member.parent_oid;
     let mut visited = HashSet::new();
     while let Some(oid) = parent {
@@ -84,10 +87,11 @@ fn hash_ancestor(
         if hash_tables.contains(&oid) {
             root = Some(oid);
         }
-        parent = members
+        let parent_member = members
             .get(&oid)
-            .with_context(|| format!("Missing partition parent OID {oid}"))?
-            .parent_oid;
+            .with_context(|| format!("Missing partition parent OID {oid}"))?;
+        copy_to_partition_root |= parent_member.unsafe_partitions;
+        parent = parent_member.parent_oid;
     }
-    Ok(root)
+    Ok(root.map(|oid| (oid, copy_to_partition_root)))
 }

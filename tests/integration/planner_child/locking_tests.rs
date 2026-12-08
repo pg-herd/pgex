@@ -509,7 +509,10 @@ async fn extension_configuration_copy_table_stays_locked_until_finish() -> Resul
     let catalog = plan.copy_catalog()?;
     assert_eq!(catalog.tables.len(), 1);
     assert_eq!(catalog.tables[0].name.table(), "settings");
-    assert_eq!(catalog.tables[0].dump_filter.as_deref(), Some("WHERE id>0"));
+    assert_eq!(
+        catalog.tables[0].extension_config_filter.as_deref(),
+        Some("WHERE id>0")
+    );
     sql.batch_execute(
         "BEGIN; LOCK TABLE unrelated_settings IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK",
     )

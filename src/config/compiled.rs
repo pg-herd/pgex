@@ -58,6 +58,7 @@ pub struct SourceFilterPolicy {
     pub shared: Option<Predicate>,
     pub table_rules: Vec<ColumnRule>,
     pub table_filters: Vec<TableFilter>,
+    pub ignore_extension_config_dump_filter: bool,
 }
 
 pub struct ColumnRule {

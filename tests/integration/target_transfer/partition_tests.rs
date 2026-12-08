@@ -182,13 +182,19 @@ async fn sync_routes_enum_hash_partitions_on_the_destination() -> Result<()> {
     dst.client()
         .batch_execute("CREATE TABLE oid_padding (id int)")
         .await?;
-    let schema = "
-        CREATE TYPE mood AS ENUM ('happy', 'sad', 'calm', 'angry', 'curious', 'neutral', 'tired', 'excited');
+    let labels = (0..64)
+        .map(|i| format!("'mood_{i}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let schema = format!(
+        "
+        CREATE TYPE mood AS ENUM ('happy', {labels});
         CREATE TABLE events (state mood, payload int) PARTITION BY HASH (state);
         CREATE TABLE events_0 PARTITION OF events FOR VALUES WITH (MODULUS 2, REMAINDER 0);
-        CREATE TABLE events_1 PARTITION OF events FOR VALUES WITH (MODULUS 2, REMAINDER 1);";
-    src.client().batch_execute(schema).await?;
-    dst.client().batch_execute(schema).await?;
+        CREATE TABLE events_1 PARTITION OF events FOR VALUES WITH (MODULUS 2, REMAINDER 1);"
+    );
+    src.client().batch_execute(&schema).await?;
+    dst.client().batch_execute(&schema).await?;
     src.client()
         .batch_execute("INSERT INTO events SELECT unnest(enum_range(NULL::mood)), 42")
         .await?;
@@ -236,6 +242,15 @@ async fn sync_routes_enum_hash_partitions_on_the_destination() -> Result<()> {
         .collect();
     assert_eq!(placements(dst.client()).await?, expected_partial);
     let log = target.stderr().await?;
+    let copies: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("statement: COPY "))
+        .collect();
+    assert_eq!(copies.len(), 1, "{log}");
+    assert!(
+        copies[0].contains(r#"statement: COPY "public"."events" "#),
+        "{copies:?}"
+    );
     let deletes: Vec<_> = log
         .lines()
         .filter(|line| line.contains("DELETE FROM"))
@@ -285,11 +300,17 @@ async fn sync_routes_enum_hash_partitions_on_the_destination() -> Result<()> {
         .into_iter()
         .map(|(label, leaf, _)| (label, leaf, 42))
         .collect();
+    let logged_source_url = format!(
+        "{}?options=-c%20log_statement%3Dall",
+        source.connection_string
+    );
     for options in [&[][..], &["--target-truncate"][..]] {
         dst.client()
             .batch_execute("UPDATE events SET payload = -1")
             .await?;
-        let refreshed = sync_command(&source, &source.connection_string, &target)
+        let source_before = source.stderr().await?;
+        let target_before = target.stderr().await?;
+        let refreshed = sync_command(&source, &logged_source_url, &target)
             .args(["--tables", "public.events"])
             .args(options)
             .output()
@@ -300,8 +321,99 @@ async fn sync_routes_enum_hash_partitions_on_the_destination() -> Result<()> {
             String::from_utf8_lossy(&refreshed.stderr)
         );
         assert_eq!(placements(dst.client()).await?, expected);
+
+        let source_log = source.stderr().await?;
+        let reads: Vec<_> = source_log[source_before.len()..]
+            .lines()
+            .filter(|line| line.contains("statement: COPY "))
+            .collect();
+        assert_eq!(reads.len(), 2, "{reads:?}");
+        for leaf in ["events_0", "events_1"] {
+            let from_leaf = format!(r#"FROM ONLY "public"."{leaf}""#);
+            assert_eq!(
+                reads
+                    .iter()
+                    .filter(|line| line.contains(&from_leaf))
+                    .count(),
+                1,
+                "{reads:?}"
+            );
+        }
+
+        let target_log = target.stderr().await?;
+        let statements = &target_log[target_before.len()..];
+        let copies: Vec<_> = statements
+            .lines()
+            .filter(|line| line.contains("statement: COPY "))
+            .collect();
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        assert!(
+            copies
+                .iter()
+                .all(|line| line.contains(r#"COPY "public"."events" "#)),
+            "{copies:?}"
+        );
+        let cleanup = if options.is_empty() {
+            r#"DELETE FROM "public"."events""#
+        } else {
+            r#"TRUNCATE "public"."events""#
+        };
+        assert_eq!(statements.matches(cleanup).count(), 1, "{statements}");
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_copies_selected_integer_hash_leaf_directly() -> Result<()> {
+    let (source, mut target) =
+        tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
+    let src = source.connector().await?.connect().await?;
+    let dst = target.connector().await?.connect().await?;
+    let schema = "
+        CREATE TABLE events (id int) PARTITION BY HASH (id);
+        CREATE TABLE events_0 PARTITION OF events FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+        CREATE TABLE events_1 PARTITION OF events FOR VALUES WITH (MODULUS 2, REMAINDER 1);";
+    src.client().batch_execute(schema).await?;
+    dst.client().batch_execute(schema).await?;
+    src.client()
+        .batch_execute("INSERT INTO events SELECT generate_series(1, 100)")
+        .await?;
+    let expected = src
+        .client()
+        .query_one("SELECT ARRAY(SELECT id FROM events_0 ORDER BY id)", &[])
+        .await?
+        .get::<Vec<i32>, _>(0);
+    assert!(!expected.is_empty() && expected.len() < 100);
+
+    target
+        .connection_string
+        .push_str("?options=-c%20log_statement%3Dall");
+    let output = sync_command(&source, &source.connection_string, &target)
+        .args(["--tables", "public.events_0"])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let copied = dst
+        .client()
+        .query_one("SELECT ARRAY(SELECT id FROM events ORDER BY id)", &[])
+        .await?
+        .get::<Vec<i32>, _>(0);
+    assert_eq!(copied, expected);
+    let log = target.stderr().await?;
+    let copies: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("statement: COPY "))
+        .collect();
+    assert_eq!(copies.len(), 1, "{log}");
+    assert!(
+        copies[0].contains(r#"statement: COPY "public"."events_0" "#),
+        "{copies:?}"
+    );
     Ok(())
 }
 

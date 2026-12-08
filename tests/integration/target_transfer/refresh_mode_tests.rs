@@ -196,7 +196,7 @@ async fn syncs_quoted_catalog_names_with_literal_filters_and_truncate() -> Resul
 }
 
 #[tokio::test]
-async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Result<()> {
+async fn filters_integer_hash_leaves_and_cleans_up_at_the_destination_root() -> Result<()> {
     let (source, mut target) =
         tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
     let source_session = source.connector().await?.connect().await?;
@@ -204,14 +204,13 @@ async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Re
     let src = source_session.client();
     let dst = target_session.client();
 
-    for (db, first_remainder) in [(src, 0), (dst, 1)] {
-        db.batch_execute(&format!(
+    for db in [src, dst] {
+        db.batch_execute(
             "CREATE TABLE orders (id integer, color text) PARTITION BY HASH (id);
-             CREATE TABLE january PARTITION OF orders FOR VALUES WITH (MODULUS 2, REMAINDER {first_remainder}) PARTITION BY RANGE (id);
+             CREATE TABLE january PARTITION OF orders FOR VALUES WITH (MODULUS 2, REMAINDER 0) PARTITION BY RANGE (id);
              CREATE TABLE january_rows PARTITION OF january DEFAULT;
-             CREATE TABLE february PARTITION OF orders FOR VALUES WITH (MODULUS 2, REMAINDER {})",
-            1 - first_remainder,
-        ))
+             CREATE TABLE february PARTITION OF orders FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        )
         .await?;
     }
     src.batch_execute(
@@ -307,9 +306,9 @@ async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Re
     );
     let after = rows().await?;
     assert_eq!(after.len(), 3);
-    assert_eq!(after[0], "february:blue");
+    assert_eq!(after[0], "january_rows:blue");
     assert!(after[1].ends_with(":keep"), "{after:?}");
-    assert_eq!(after[2], "january_rows:red");
+    assert_eq!(after[2], "february:red");
 
     tokio::fs::write(config.path(), rules("")).await?;
     let output = run().arg("--target-truncate").output().await?;
@@ -318,7 +317,7 @@ async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Re
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(rows().await?, ["february:blue", "january_rows:red"]);
+    assert_eq!(rows().await?, ["january_rows:blue", "february:red"]);
 
     dst.batch_execute("INSERT INTO orders SELECT id, 'green' FROM orders;")
         .await?;
@@ -336,7 +335,7 @@ async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Re
     );
     assert_eq!(
         rows().await?,
-        ["february:blue", "february:blue", "january_rows:red"]
+        ["january_rows:blue", "january_rows:blue", "february:red"]
     );
     let after = target.stderr().await?;
     let statements = after
@@ -361,6 +360,6 @@ async fn filters_hash_leaves_before_routing_through_the_destination_root() -> Re
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(rows().await?, ["february:blue"]);
+    assert_eq!(rows().await?, ["january_rows:blue"]);
     Ok(())
 }

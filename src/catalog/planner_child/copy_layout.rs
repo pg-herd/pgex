@@ -19,12 +19,14 @@ pub struct CopyTable {
     pub columns: Vec<CopyColumn>,
     /// Closest ancestors first, for applying a filter set on a selected root.
     pub ancestors: Vec<QualifiedTable>,
-    pub dump_filter: Option<String>,
+    /// Complete WHERE clause supplied by pg_dump for an extension configuration table.
+    pub extension_config_filter: Option<String>,
     pub partition_root: Option<CopyPartitionRoot>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct CopyPartitionRoot {
+    pub copy_to_partition_root: bool,
     pub name: QualifiedTable,
     pub selected_leaf_count: u32,
 }
@@ -86,6 +88,7 @@ impl Planned {
                 .as_ref()
                 .map(|root| {
                     Ok::<_, anyhow::Error>(CopyPartitionRoot {
+                        copy_to_partition_root: root.copy_to_partition_root,
                         name: QualifiedTable::from_catalog(
                             str::from_utf8(&root.schema)?.to_owned(),
                             str::from_utf8(&root.name)?.to_owned(),
@@ -104,8 +107,8 @@ impl Planned {
                 columns,
                 ancestors,
                 partition_root,
-                dump_filter: job
-                    .filter_clause
+                extension_config_filter: job
+                    .extension_config_filter
                     .as_deref()
                     .map(str::from_utf8)
                     .transpose()?

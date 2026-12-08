@@ -36,19 +36,19 @@ pub struct PostgresTargetOptions {
 }
 
 pub struct PostgresTable {
+    pub copy_to_partition_root: bool,
     pub name: QualifiedTable,
     pub columns: Vec<String>,
     pub copy_filter: Option<Predicate>,
     pub delete_filter: Option<Predicate>,
+    pub extension_config_filter: Option<String>,
 }
 
 pub enum CopyJob {
-    /// Read and refresh the named table including its descendants.
-    TableAndDescendants(PostgresTable),
     /// Read and refresh only the named physical table.
     Table(PostgresTable),
-    /// Read individual leaves and write their rows through one destination root.
-    CopyThroughRoot {
+    /// Read individual leaves and apply cleanup once at the destination root.
+    HashPartitionGroup {
         destination: QualifiedTable,
         sources: Vec<PostgresTable>,
         delete_filter: Option<Predicate>,
@@ -58,22 +58,22 @@ pub enum CopyJob {
 impl CopyJob {
     fn sources(&self) -> &[PostgresTable] {
         match self {
-            Self::TableAndDescendants(table) | Self::Table(table) => std::slice::from_ref(table),
-            Self::CopyThroughRoot { sources, .. } => sources,
+            Self::Table(table) => std::slice::from_ref(table),
+            Self::HashPartitionGroup { sources, .. } => sources,
         }
     }
 
     fn destination(&self) -> &QualifiedTable {
         match self {
-            Self::TableAndDescendants(table) | Self::Table(table) => &table.name,
-            Self::CopyThroughRoot { destination, .. } => destination,
+            Self::Table(table) => &table.name,
+            Self::HashPartitionGroup { destination, .. } => destination,
         }
     }
 
     fn delete_filter(&self) -> Option<&Predicate> {
         match self {
-            Self::TableAndDescendants(table) | Self::Table(table) => table.delete_filter.as_ref(),
-            Self::CopyThroughRoot { delete_filter, .. } => delete_filter.as_ref(),
+            Self::Table(table) => table.delete_filter.as_ref(),
+            Self::HashPartitionGroup { delete_filter, .. } => delete_filter.as_ref(),
         }
     }
 }
@@ -82,6 +82,11 @@ impl From<&SyncTable<'_>> for PostgresTable {
     fn from(table: &SyncTable<'_>) -> Self {
         Self {
             name: table.layout.name.clone(),
+            copy_to_partition_root: table
+                .layout
+                .partition_root
+                .as_ref()
+                .is_some_and(|root| root.copy_to_partition_root),
             columns: table
                 .layout
                 .columns
@@ -91,6 +96,7 @@ impl From<&SyncTable<'_>> for PostgresTable {
                 .collect(),
             copy_filter: table.copy_filter.cloned(),
             delete_filter: table.delete_filter.cloned(),
+            extension_config_filter: table.extension_config_filter.map(str::to_owned),
         }
     }
 }
@@ -114,17 +120,10 @@ impl Target for PostgresTarget {
         let mut jobs: Vec<_> = plan
             .tables
             .iter()
-            .map(|table| {
-                let copy = PostgresTable::from(table);
-                if table.include_descendants {
-                    CopyJob::TableAndDescendants(copy)
-                } else {
-                    CopyJob::Table(copy)
-                }
-            })
+            .map(|table| CopyJob::Table(PostgresTable::from(table)))
             .collect();
         for hash in &plan.hash_copies {
-            jobs.push(CopyJob::CopyThroughRoot {
+            jobs.push(CopyJob::HashPartitionGroup {
                 destination: hash.destination.clone(),
                 sources: hash.sources.iter().map(PostgresTable::from).collect(),
                 delete_filter: hash.delete_filter.cloned(),
@@ -136,12 +135,14 @@ impl Target for PostgresTarget {
 
 impl PostgresTarget {
     pub async fn copy_jobs(&self, readers: &SnapshotReaders<'_>, jobs: Vec<CopyJob>) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
         let uses_filters = jobs.iter().any(|job| {
             job.delete_filter().is_some()
-                || job
-                    .sources()
-                    .iter()
-                    .any(|source| source.copy_filter.is_some())
+                || job.sources().iter().any(|source| {
+                    source.copy_filter.is_some() || source.extension_config_filter.is_some()
+                })
         });
         let parallel_transfers = self.options.workers;
         let reader_limit = readers.connection_limit();

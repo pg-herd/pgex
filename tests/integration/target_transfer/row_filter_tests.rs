@@ -1,5 +1,5 @@
 use super::{PostgresTestDatabase, sync_command};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use pgex::connection::Row;
 
 #[tokio::test]
@@ -257,5 +257,123 @@ async fn refreshes_filtered_rows_and_rolls_back_the_group_if_copy_fails() -> Res
     );
     source_session.close().await;
     target_session.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_respects_extension_configuration_filters_and_overrides() -> Result<()> {
+    let (source, target) =
+        tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
+    let src = source.connector().await?.connect().await?;
+    let dst = target.connector().await?.connect().await?;
+    // Model a table registered by pg_extension_config_dump() in an extension script.
+    src.client()
+        .batch_execute(
+            "
+        CREATE TABLE extension_settings (id int PRIMARY KEY);
+        ALTER EXTENSION plpgsql ADD TABLE extension_settings;
+        UPDATE pg_catalog.pg_extension
+        SET extconfig = ARRAY['extension_settings'::regclass::oid],
+            extcondition = ARRAY['WHERE id > 0']
+        WHERE extname = 'plpgsql';
+        INSERT INTO extension_settings VALUES (0), (1), (2);
+        CREATE TABLE ordinary (id int);
+        INSERT INTO ordinary VALUES (42);",
+        )
+        .await?;
+    dst.client()
+        .batch_execute(
+            "
+        CREATE TABLE extension_settings (id int PRIMARY KEY);
+        INSERT INTO extension_settings VALUES (0), (2), (9);
+        CREATE TABLE ordinary (id int);",
+        )
+        .await?;
+    let run = async |options: &[&str]| -> Result<String> {
+        let result = sync_command(&source, &source.connection_string, &target)
+            .args(["--tables", "public.extension_settings"])
+            .args(options)
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        Ok(stderr.into_owned())
+    };
+    let rows = async || -> Result<Vec<i32>> {
+        Ok(dst
+            .client()
+            .query_one(
+                "SELECT ARRAY(SELECT id FROM extension_settings ORDER BY id)",
+                &[],
+            )
+            .await?
+            .try_get(0)?)
+    };
+    for ignore in [false, true] {
+        let output = sync_command(&source, &source.connection_string, &target)
+            .args(["--tables", "public.ordinary", "--target-truncate"])
+            .arg(format!("--ignore-extension-config-dump-filter={ignore}"))
+            .output()
+            .await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(rows().await?, [0, 2, 9]);
+        let row = dst
+            .client()
+            .query_one("SELECT id FROM ordinary", &[])
+            .await?;
+        assert_eq!(row.try_get::<i32, _>(0)?, 42);
+    }
+    let skipped = |stderr: &str| stderr.contains(r#"skipping "public"."extension_settings""#);
+    for options in [&[][..], &["--where", "id <> 2"][..]] {
+        assert!(skipped(&run(options).await?));
+        assert_eq!(rows().await?, [0, 2, 9]);
+    }
+
+    let config = tempfile::NamedTempFile::new()?;
+    let path = config.path().to_str().context("UTF-8 config path")?;
+    std::fs::write(
+        path,
+        "
+target:
+  delete_filters:
+    public.extension_settings: 'id <> 2'
+",
+    )?;
+    assert!(skipped(
+        &run(&["--config", path, "--target-truncate"]).await?
+    ));
+    assert_eq!(rows().await?, [0, 2, 9]);
+
+    run(&["--target-skip-delete", "--where", "id = 1"]).await?;
+    assert_eq!(rows().await?, [0, 1, 2, 9]);
+
+    // The user explicitly asked to delete row 0. The extension filter applies to COPY only.
+    run(&["--config", path, "--where", "id <> 2"]).await?;
+    assert_eq!(rows().await?, [1, 2]);
+
+    dst.client()
+        .batch_execute("INSERT INTO extension_settings VALUES (9)")
+        .await?;
+    run(&["--ignore-extension-config-dump-filter", "--where", "id = 0"]).await?;
+    assert_eq!(rows().await?, [0, 1, 2, 9]);
+
+    std::fs::write(
+        path,
+        "copy_rules: {ignore_extension_config_dump_filter: true}",
+    )?;
+    run(&["--config", path, "--target-truncate"]).await?;
+    assert_eq!(rows().await?, [0, 1, 2]);
+    assert!(skipped(
+        &run(&[
+            "--config",
+            path,
+            "--ignore-extension-config-dump-filter=false"
+        ])
+        .await?
+    ));
     Ok(())
 }

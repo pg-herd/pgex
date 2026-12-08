@@ -35,5 +35,6 @@ typedef void (*PgexReceiveRelationIdentity)(void *context, uint32_t relation_oid
                                            char relation_kind);
 typedef void (*PgexReceivePartitionMember)(void *context, uint32_t relation_oid,
                                           uint32_t parent_oid, const char *schema,
-                                          const char *name, bool is_leaf);
+                                          const char *name, bool is_leaf,
+                                          bool unsafe_partitions);
 #endif

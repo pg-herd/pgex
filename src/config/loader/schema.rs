@@ -73,6 +73,7 @@ pub(super) struct CopyRules {
     pub tables: Option<Vec<TableEntry>>,
     #[serde(rename = "where")]
     pub shared: Option<Text>,
+    pub ignore_extension_config_dump_filter: Option<bool>,
     pub table_rules: Option<Vec<ColumnRule>>,
     pub table_filters: Option<BTreeMap<String, TableRules>>,
 }

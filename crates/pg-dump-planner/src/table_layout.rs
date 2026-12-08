@@ -43,7 +43,7 @@ pub struct SourceCopyTable {
     pub relation_oid: u32,
     /// Optional SQL clause from extension configuration.
     #[prost(bytes = "vec", optional, tag = "2")]
-    pub filter_clause: Option<Vec<u8>>,
+    pub extension_config_filter: Option<Vec<u8>>,
     #[prost(message, optional, tag = "3")]
     pub partition_root: Option<SourcePartitionRoot>,
 }
@@ -51,6 +51,8 @@ pub struct SourceCopyTable {
 /// The hash partition root that receives this leaf's rows.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct SourcePartitionRoot {
+    #[prost(bool, tag = "5")]
+    pub copy_to_partition_root: bool,
     #[prost(uint32, tag = "2")]
     pub selected_leaf_count: u32,
     #[prost(bytes = "vec", tag = "3")]
@@ -61,6 +63,7 @@ pub struct SourcePartitionRoot {
 
 /// A node in the partition inventory, including nodes outside the COPY list.
 pub struct PartitionMember {
+    pub unsafe_partitions: bool,
     pub is_leaf: bool,
     pub relation_oid: u32,
     pub parent_oid: Option<u32>,
@@ -161,13 +164,16 @@ pub(crate) unsafe extern "C" fn receive_table_layout(
 pub(crate) unsafe extern "C" fn receive_copy(
     context: *mut c_void,
     relation_oid: u32,
-    filter_clause: *const c_char,
+    extension_config_filter: *const c_char,
 ) {
     let archive = unsafe { &mut *context.cast::<Archive>() };
     archive.copy_tables.push(SourceCopyTable {
         relation_oid,
-        filter_clause: (!filter_clause.is_null())
-            .then(|| unsafe { CStr::from_ptr(filter_clause) }.to_bytes().to_vec()),
+        extension_config_filter: (!extension_config_filter.is_null()).then(|| {
+            unsafe { CStr::from_ptr(extension_config_filter) }
+                .to_bytes()
+                .to_vec()
+        }),
         partition_root: None,
     });
 }
@@ -195,9 +201,11 @@ pub(crate) unsafe extern "C" fn receive_partition_member(
     schema: *const c_char,
     name: *const c_char,
     is_leaf: bool,
+    unsafe_partitions: bool,
 ) {
     let archive = unsafe { &mut *context.cast::<Archive>() };
     archive.partition_members.push(PartitionMember {
+        unsafe_partitions,
         is_leaf,
         relation_oid,
         parent_oid: (parent_oid != 0).then_some(parent_oid),

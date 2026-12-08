@@ -427,14 +427,38 @@ For a hash partition, a leaf's `where` filters source COPY only. Pgex rejects
 `target.delete_where` on a hash leaf. Set it on the partition root to control
 DELETE. Without it, DELETE uses the root's effective source condition. When
 only some leaves are selected, pgex still runs one DELETE at the destination
-root and copies only the selected source leaves. PostgreSQL routes those rows
-to the destination partitions. Without an effective DELETE condition, the
+root and copies only the selected source leaves. For hash partitioning on enum
+keys, COPY writes through the destination root so PostgreSQL can route the rows.
+Integer hash partitions copy directly to the matching destination leaves.
+Without an effective DELETE condition, the
 DELETE clears the whole destination tree.
 
 Every YAML condition is syntax-checked when the file is loaded, even if a CLI
 setting will replace it. Parameter values are checked for all conditions retained
 after merging, including rules that might not match a table in this run.
 YAML parameter values used only by tables omitted through `--tables` may stay in the file.
+
+#### Extension configuration tables
+
+Some extensions install initial rows in configuration tables that also hold
+user-added rows. An extension can give pg_dump a filter that selects only the
+rows to copy. Pgex combines that filter with any configured source condition.
+
+During a delete-and-copy refresh, pgex skips a table with an active extension
+filter unless it has an explicit destination `delete_where` condition. Pgex
+reports the skip and continues with the other tables. An explicit delete
+condition applies as written and can delete rows installed by the extension.
+`--target-skip-delete` appends the filtered rows. `--target-truncate` skips
+tables with an active extension filter because it clears the whole table.
+When an active extension filter would cause pgex to skip a selected hash leaf,
+pgex skips DELETE for the whole tree and omits its COPY jobs. TRUNCATE fails
+before writing in that case.
+
+Use `--ignore-extension-config-dump-filter` or set
+`copy_rules.ignore_extension_config_dump_filter: true` to ignore the
+extension's filter for selected tables. This allows copying extension-installed
+rows. Configured source and destination filters still apply. An explicit table
+list limits which tables pgex refreshes in either mode.
 
 ## Refresh behavior
 
@@ -549,6 +573,7 @@ Use `--target-skip-delete=false`, for example, to explicitly disable a YAML sett
 | --- | --- | --- |
 | `--tables TABLE_LIST` | `copy_rules.tables` | Discover source tables; explicit input is one comma-separated list with no spaces around commas. |
 | `--where PREDICATE` | `copy_rules.where` | Defaults to all rows when no table-specific filter or column rule applies. Supply a SQL expression without `WHERE`. |
+| `--ignore-extension-config-dump-filter[=BOOL]` | `copy_rules.ignore_extension_config_dump_filter` | `false`; ignore pg_dump’s row filter for extension configuration tables. |
 | `--param NAME=VALUE` | `params.NAME` | No parameter values; repeat for different names. |
 
 ### Source sessions and snapshots

@@ -14,6 +14,14 @@ use super::copy_selection::SyncCatalog;
 pub struct SyncPlan<'a> {
     pub tables: Vec<SyncTable<'a>>,
     pub hash_copies: Vec<HashCopy<'a>>,
+    pub skipped_extension_tables: Vec<&'a QualifiedTable>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RefreshMode {
+    Append,
+    Delete,
+    Truncate,
 }
 
 pub struct HashCopy<'a> {
@@ -24,15 +32,16 @@ pub struct HashCopy<'a> {
 
 pub struct SyncTable<'a> {
     pub layout: &'a TableLayout,
-    pub include_descendants: bool,
     pub copy_filter: Option<&'a Predicate>,
     pub delete_filter: Option<&'a Predicate>,
+    pub extension_config_filter: Option<&'a str>,
 }
 
 pub fn plan_sync<'a>(
     selection: &'a SyncCatalog,
     filters: &'a SourceFilterPolicy,
     delete_filters: &'a [TableFilter],
+    refresh: RefreshMode,
 ) -> Result<SyncPlan<'a>> {
     let catalog = &selection.catalog;
     for filter in delete_filters {
@@ -63,10 +72,15 @@ pub fn plan_sync<'a>(
     )?;
     let mut tables = Vec::new();
     let mut hash_leaves = BTreeMap::<_, Vec<_>>::new();
+    let mut skipped_extension_tables = Vec::new();
     for layout in &catalog.tables {
         let table = plan_table(layout, selection, filters, &table_filters, &delete_filters);
         if let Some(root) = &layout.partition_root {
             hash_leaves.entry(&root.name).or_default().push(table);
+        } else if table.extension_config_filter.is_some()
+            && extension_filter_blocks_refresh(refresh, layout, selection, &delete_filters)
+        {
+            skipped_extension_tables.push(&layout.name);
         } else {
             tables.push(table);
         }
@@ -75,31 +89,35 @@ pub fn plan_sync<'a>(
     let mut hash_copies = Vec::new();
     for (name, leaves) in hash_leaves {
         let root = &selection.hash_roots[name];
-        let mut root_plan = plan_table(
-            &root.layout,
-            selection,
-            filters,
-            &table_filters,
-            &delete_filters,
-        );
-        if root.whole_tree_selected
-            && leaves
-                .iter()
-                .all(|leaf| leaf.copy_filter == root_plan.copy_filter)
+        let root_plan = plan_table(root, selection, filters, &table_filters, &delete_filters);
+        if leaves
+            .iter()
+            .any(|leaf| leaf.extension_config_filter.is_some())
+            && extension_filter_blocks_refresh(refresh, root, selection, &delete_filters)
         {
-            root_plan.include_descendants = true;
-            tables.push(root_plan);
-        } else {
-            hash_copies.push(HashCopy {
-                destination: &root.layout.name,
-                sources: leaves,
-                delete_filter: root_plan.delete_filter,
-            });
+            ensure!(
+                !matches!(refresh, RefreshMode::Truncate),
+                "Cannot truncate {} because some selected leaves have no COPY job.",
+                root.name,
+            );
+            skipped_extension_tables.extend(
+                leaves
+                    .iter()
+                    .filter(|leaf| leaf.extension_config_filter.is_some())
+                    .map(|leaf| &leaf.layout.name),
+            );
+            continue;
         }
+        hash_copies.push(HashCopy {
+            destination: &root.name,
+            sources: leaves,
+            delete_filter: root_plan.delete_filter,
+        });
     }
     Ok(SyncPlan {
         tables,
         hash_copies,
+        skipped_extension_tables,
     })
 }
 
@@ -120,9 +138,26 @@ fn plan_table<'a>(
     };
     SyncTable {
         layout,
-        include_descendants: false,
         copy_filter,
         delete_filter,
+        extension_config_filter: if filters.ignore_extension_config_dump_filter {
+            None
+        } else {
+            layout.extension_config_filter.as_deref()
+        },
+    }
+}
+
+fn extension_filter_blocks_refresh(
+    refresh: RefreshMode,
+    layout: &TableLayout,
+    selection: &SyncCatalog,
+    delete_filters: &BTreeMap<&QualifiedTable, &TableFilter>,
+) -> bool {
+    match refresh {
+        RefreshMode::Append => false,
+        RefreshMode::Delete => filter_for_table(layout, selection, delete_filters).is_none(),
+        RefreshMode::Truncate => true,
     }
 }
 

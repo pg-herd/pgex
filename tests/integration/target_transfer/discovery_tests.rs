@@ -107,11 +107,14 @@ async fn partial_hash_truncate_commits_before_copy_and_copy_failure_rolls_back_l
         assert_eq!(statements[0], "BEGIN");
         assert_eq!(statements[1], r#"TRUNCATE "public"."events""#);
         assert_eq!(statements[2..4], ["COMMIT", "BEGIN"]);
-        assert!(
-            statements[4..6]
-                .iter()
-                .all(|sql| sql.starts_with(r#"COPY "public"."events" "#))
-        );
+        for leaf in ["e0", "e1"] {
+            assert!(
+                statements[4..6]
+                    .iter()
+                    .any(|sql| sql.starts_with(&format!(r#"COPY "public"."{leaf}" "#))),
+                "{statements:?}"
+            );
+        }
         assert_eq!(statements[6], if fail { "ROLLBACK" } else { "COMMIT" });
     }
     Ok(())
@@ -170,5 +173,63 @@ async fn standby_sync_omits_unlogged_rows_for_full_and_explicit_selection() -> R
         );
         assert_eq!(row.get::<Vec<i32>, _>(1), [-2]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn skipping_a_filtered_extension_leaf_preserves_its_destination_rows() -> Result<()> {
+    let (source, target) =
+        tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
+    let src = source.connector().await?.connect().await?;
+    let dst = target.connector().await?.connect().await?;
+    let schema = "CREATE TABLE settings(id int) PARTITION BY HASH(id);
+        CREATE TABLE installed PARTITION OF settings FOR VALUES WITH (modulus 2,remainder 0);
+        CREATE TABLE regular PARTITION OF settings FOR VALUES WITH (modulus 2,remainder 1)";
+    for session in [&src, &dst] {
+        session.client().batch_execute(schema).await?;
+    }
+    src.client()
+        .batch_execute(
+            "ALTER EXTENSION plpgsql ADD TABLE installed;
+        UPDATE pg_extension SET extconfig=ARRAY['installed'::regclass::oid],
+            extcondition=ARRAY['WHERE id > 0'] WHERE extname='plpgsql';
+        INSERT INTO settings SELECT i FROM generate_series(1,30) i",
+        )
+        .await?;
+    dst.client()
+        .batch_execute("INSERT INTO settings SELECT i FROM generate_series(-30,-1) i")
+        .await?;
+    let installed_rows = async || -> Result<Vec<i32>> {
+        Ok(dst
+            .client()
+            .query_one("SELECT ARRAY(SELECT id FROM installed ORDER BY id)", &[])
+            .await?
+            .get(0))
+    };
+    let before = installed_rows().await?;
+    assert!(!before.is_empty());
+    let truncate = sync_command(&source, &source.connection_string, &target)
+        .arg("--target-truncate")
+        .output()
+        .await?;
+    let error = String::from_utf8_lossy(&truncate.stderr);
+    assert!(
+        !truncate.status.success() && error.contains("some selected leaves have no COPY job"),
+        "{error}"
+    );
+    assert_eq!(installed_rows().await?, before);
+    let output = sync_command(&source, &source.connection_string, &target)
+        .output()
+        .await?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains(r#"skipping "public"."installed""#),
+        "{stderr}"
+    );
+    assert_eq!(
+        installed_rows().await?,
+        before,
+        "a DELETE issued for the sibling partition cleared the skipped leaf"
+    );
     Ok(())
 }

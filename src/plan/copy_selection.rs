@@ -12,12 +12,7 @@ pub struct SyncCatalog {
     pub(super) selected: BTreeSet<QualifiedTable>,
     pub(super) partition_parents: BTreeSet<QualifiedTable>,
     pub(super) hash_leaf_roots: BTreeMap<QualifiedTable, QualifiedTable>,
-    pub(super) hash_roots: BTreeMap<QualifiedTable, HashRoot>,
-}
-
-pub(super) struct HashRoot {
-    pub(super) layout: CopyTable,
-    pub(super) whole_tree_selected: bool,
+    pub(super) hash_roots: BTreeMap<QualifiedTable, CopyTable>,
 }
 
 pub fn select_tables_for_sync(
@@ -41,7 +36,7 @@ pub fn select_tables_for_sync(
         .filter_map(|(name, selection)| {
             if selection.available_leaves == selection.root.selected_leaf_count {
                 Some(build_hash_root_copy(planned, selection).map(|layout| {
-                    (name.clone(), HashRoot { layout, whole_tree_selected: selection.whole_tree_selected })
+                    (name.clone(), layout)
                 }))
             } else {
                 eprintln!("Warning: skipping {name} because its hash partition tree has leaves that COPY would omit");
@@ -55,11 +50,10 @@ pub fn select_tables_for_sync(
         .filter(|name| !root_copies.contains_key(name))
         .collect();
     catalog.tables.retain(|table| {
-        if table.dump_filter.is_some() {
-            eprintln!("Warning: skipping {} because copying tables with extension dump filters is unsupported", table.name);
-            return false;
-        }
-        !table.partition_root.as_ref().is_some_and(|root| skipped_roots.contains(&root.name))
+        !table
+            .partition_root
+            .as_ref()
+            .is_some_and(|root| skipped_roots.contains(&root.name))
     });
     let partition_parents = planned
         .table_layouts
@@ -113,7 +107,7 @@ fn selected_hash_roots<'a>(
             available_leaves: 0,
             whole_tree_selected,
         });
-        entry.available_leaves += u32::from(table.dump_filter.is_none());
+        entry.available_leaves += 1;
     }
     roots
 }
@@ -135,7 +129,7 @@ fn build_hash_root_copy(planned: &Planned, selection: &HashRootSelection<'_>) ->
                 })
                 .collect(),
             ancestors: selection.ancestors.to_vec(),
-            dump_filter: None,
+            extension_config_filter: None,
             partition_root: None,
         });
     }
@@ -160,9 +154,10 @@ fn build_hash_root_copy(planned: &Planned, selection: &HashRootSelection<'_>) ->
         name: name.clone(),
         columns,
         ancestors: selection.ancestors.to_vec(),
-        dump_filter: None,
+        extension_config_filter: None,
         partition_root: Some(CopyPartitionRoot {
             name: name.clone(),
+            copy_to_partition_root: selection.root.copy_to_partition_root,
             selected_leaf_count: selection.root.selected_leaf_count,
         }),
     })
@@ -173,20 +168,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracks_whether_the_hash_root_can_be_read_as_a_whole() {
+    fn tracks_selection_for_the_hash_root_layout() {
         let root: QualifiedTable = "public.events".parse().unwrap();
         let ancestor: QualifiedTable = "public.outer_events".parse().unwrap();
         let mut leaves = ["public.events_0", "public.events_1"].map(|name| CopyTable {
             name: name.parse().unwrap(),
             columns: Vec::new(),
             ancestors: Vec::new(),
-            dump_filter: None,
+            extension_config_filter: None,
             partition_root: None,
         });
         for leaf in &mut leaves {
             leaf.ancestors = vec![root.clone(), ancestor.clone()];
             leaf.partition_root = Some(CopyPartitionRoot {
                 name: root.clone(),
+                copy_to_partition_root: false,
                 selected_leaf_count: 2,
             });
         }
@@ -201,8 +197,7 @@ mod tests {
             assert_eq!(roots[&root].ancestors, [ancestor.clone()]);
         }
 
-        leaves[1].dump_filter = Some("WHERE id > 0".into());
-        let roots = selected_hash_roots(&leaves, &[]);
+        let roots = selected_hash_roots(&leaves[..1], &[]);
         assert_eq!(roots[&root].available_leaves, 1);
         assert_eq!(roots[&root].root.selected_leaf_count, 2);
     }

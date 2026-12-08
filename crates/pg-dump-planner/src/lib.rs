@@ -94,6 +94,7 @@ pub unsafe fn discover_and_plan_schema(
                 *const c_char,
                 *const c_char,
                 bool,
+                bool,
             ),
             receive_relation_identity: unsafe extern "C" fn(
                 *mut c_void,

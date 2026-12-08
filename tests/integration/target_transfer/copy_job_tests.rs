@@ -45,7 +45,7 @@ async fn ids(session: &Session, query: &str) -> Result<Vec<i32>> {
 }
 
 #[tokio::test]
-async fn sync_copies_all_hash_partitions_through_the_root() -> Result<()> {
+async fn sync_copies_all_integer_hash_leaves_when_root_is_selected() -> Result<()> {
     let (source, destination) =
         tokio::try_join!(PostgresTestDatabase::start(), PostgresTestDatabase::start())?;
     let mut sync = super::sync_command(&source, &source.connection_string, &destination);
@@ -54,23 +54,21 @@ async fn sync_copies_all_hash_partitions_through_the_root() -> Result<()> {
     let destination = destination.connector().await?;
     let src = source.connect().await?;
     let dst = destination.connect().await?;
-    // Different bounds for the same leaf names guarantee cross-leaf routing.
-    for (session, offset) in [(&src, 0), (&dst, 1)] {
+    for session in [&src, &dst] {
         session
             .client()
             .batch_execute("CREATE TABLE events(id int) PARTITION BY HASH (id)")
             .await?;
         for leaf in 0..3 {
-            let remainder = (leaf + offset) % 3;
             session.client().batch_execute(&format!(
-                "CREATE TABLE leaf{leaf} PARTITION OF events FOR VALUES WITH (MODULUS 3, REMAINDER {remainder})"
+                "CREATE TABLE leaf{leaf} PARTITION OF events FOR VALUES WITH (MODULUS 3, REMAINDER {leaf})"
             )).await?;
         }
     }
     src.client()
         .batch_execute("INSERT INTO events SELECT generate_series(1,100)")
         .await?;
-    // The current sync runner supplies only the root. It must still read every descendant.
+    // Selecting the root must copy every descendant.
     let output = sync.output().await?;
     assert!(
         output.status.success(),
@@ -112,10 +110,12 @@ async fn physical_table_job_excludes_inherited_rows_on_both_sides() -> Result<()
             &source,
             &destination,
             CopyJob::Table(PostgresTable {
+                copy_to_partition_root: false,
                 name: "public.parent".parse()?,
                 columns: vec!["id".into()],
                 copy_filter: None,
                 delete_filter: None,
+                extension_config_filter: None,
             }),
         ),
     )

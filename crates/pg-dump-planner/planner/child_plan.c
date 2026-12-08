@@ -157,7 +157,8 @@ static void emit_discovery_results(void *context, const TableInfo *tables, int n
             Oid parent_oid = table->ispartition ? table->parents[0]->dobj.catId.oid : InvalidOid;
             receive_partition_member(context, table->dobj.catId.oid, parent_oid,
                                      table->dobj.namespace->dobj.name, table->dobj.name,
-                                     table->relkind != RELKIND_PARTITIONED_TABLE);
+                                     table->relkind != RELKIND_PARTITIONED_TABLE,
+                                     table->unsafe_partitions);
         }
         if (dump_data && table->relkind == RELKIND_RELATION &&
             table->dataObj && table->dataObj->dobj.objType == DO_TABLE_DATA)

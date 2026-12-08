@@ -16,13 +16,6 @@ pub(super) struct TableWriteResult {
     pub(super) payload_bytes: u64,
 }
 
-fn source_only_keyword(job: &CopyJob) -> &'static str {
-    match job {
-        CopyJob::TableAndDescendants(_) => "",
-        CopyJob::Table(_) | CopyJob::CopyThroughRoot { .. } => "ONLY ",
-    }
-}
-
 fn destination_only_keyword(job: &CopyJob) -> &'static str {
     if matches!(job, CopyJob::Table(_)) {
         "ONLY "
@@ -32,7 +25,6 @@ fn destination_only_keyword(job: &CopyJob) -> &'static str {
 }
 
 pub(super) async fn lock_copy_source(source: &Session, job: &CopyJob) -> Result<()> {
-    let only = source_only_keyword(job);
     // COPY runs on a separate connection. If the planner holds a shared lock,
     // queued DDL can block the reader while waiting for the planner to finish.
     // NOWAIT breaks that dependency before we refresh the destination.
@@ -44,7 +36,7 @@ pub(super) async fn lock_copy_source(source: &Session, job: &CopyJob) -> Result<
         source
             .client()
             .batch_execute(&format!(
-                "LOCK TABLE {only}{relation} IN ACCESS SHARE MODE NOWAIT"
+                "LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE NOWAIT"
             ))
             .await
             .with_context(|| format!("Acquire source COPY lock on {relation} without waiting"))?;
@@ -71,15 +63,19 @@ async fn copy_table(
     job: &CopyJob,
     table: &PostgresTable,
 ) -> Result<TableWriteResult> {
-    let only = source_only_keyword(job);
     let mut destination_guard = destination.client().connection().await?;
     let destination = destination_guard.get().await?;
     let mut source_guard = source.client().connection().await?;
     let source = source_guard.get().await?;
     let source_relation =
         source.quote_qualified_identifier(table.name.schema(), table.name.table())?;
-    let target_relation = destination
-        .quote_qualified_identifier(job.destination().schema(), job.destination().table())?;
+    let target = if table.copy_to_partition_root {
+        job.destination()
+    } else {
+        &table.name
+    };
+    let target_relation =
+        destination.quote_qualified_identifier(target.schema(), target.table())?;
     let source_columns = table
         .columns
         .iter()
@@ -96,10 +92,14 @@ async fn copy_table(
         .copy_filter
         .as_ref()
         .map(|predicate| copy_condition(predicate, source))
-        .transpose()?
-        .map_or_else(String::new, |condition| where_clause(&condition));
+        .transpose()?;
+    let copy_filter = combine_extension_and_user_copy_filters(
+        &source_relation,
+        table.extension_config_filter.as_deref(),
+        copy_filter.as_deref(),
+    );
     let copy_out = format!(
-        "COPY (SELECT {source_columns} FROM {only}{source_relation}{copy_filter}) TO STDOUT (FORMAT TEXT)"
+        "COPY (SELECT {source_columns} FROM ONLY {source_relation}{copy_filter}) TO STDOUT (FORMAT TEXT)"
     );
     let copy_columns = if target_columns.is_empty() {
         String::new()
@@ -134,6 +134,24 @@ pub(super) async fn delete_rows(destination: &Session, job: &CopyJob) -> Result<
         .await
         .context("Delete destination rows")?;
     Ok(())
+}
+
+fn combine_extension_and_user_copy_filters(
+    relation: &str,
+    extension_config_filter: Option<&str>,
+    user_filter: Option<&str>,
+) -> String {
+    match (extension_config_filter, user_filter) {
+        (None, None) => String::new(),
+        (None, Some(filter)) => where_clause(filter),
+        (Some(clause), None) => format!(" {clause}\n"),
+        // pg_dump gives us a complete WHERE clause. Keep it intact and match
+        // row versions within this physical table using their ctid.
+        (Some(clause), Some(filter)) => format!(
+            "{} AND ctid IN (SELECT ctid FROM ONLY {relation} {clause}\n)",
+            where_clause(filter)
+        ),
+    }
 }
 
 pub(super) async fn truncate_tables(destination: &Session, jobs: &[CopyJob]) -> Result<()> {

@@ -25,6 +25,8 @@ impl ParsedCopyRules {
         path: &Path,
     ) -> Result<Self> {
         let mut parsed = Self::default();
+        parsed.selection.ignore_extension_config_dump_filter =
+            rules.ignore_extension_config_dump_filter;
         if let Some(entries) = rules.tables {
             let mut tables = Vec::with_capacity(entries.len());
             for (index, entry) in entries.into_iter().enumerate() {
